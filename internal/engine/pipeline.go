@@ -1,0 +1,263 @@
+// Package engine 实现扫描流水线编排、资产变动对比与定时监控调度器。
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"zichan/internal/collect"
+	"zichan/internal/model"
+	"zichan/internal/notify"
+	"zichan/internal/store"
+)
+
+// Pipeline 扫描流水线。
+type Pipeline struct {
+	Store  *store.Store
+	Cfg    *EngineConfig
+	DBPath string // 数据库文件路径（截图目录 = 同目录下 screenshots/）
+}
+
+// EngineConfig 引擎运行参数（来自应用配置）。
+type EngineConfig struct {
+	HTTPTimeout     time.Duration
+	HTTPConcurrency int
+	PortTimeout     time.Duration
+	PortConcurrency int
+	DNSConcurrency  int
+	MaxTargets      int
+}
+
+// ScanSummary 一次扫描的结果摘要。
+type ScanSummary struct {
+	RunID    int64         `json:"run_id"`
+	Total    int           `json:"total"`
+	Added    int           `json:"added"`
+	Removed  int           `json:"removed"`
+	Changed  int           `json:"changed"`
+	Duration time.Duration `json:"-"`
+	Message  string        `json:"message"`
+}
+
+// defaultSources 未勾选任何源时的默认采集源集合。
+var defaultSources = []string{
+	collect.SrcSubfinder, collect.SrcCrtsh, collect.SrcDNSBrute,
+	collect.SrcResolve, collect.SrcPortScan, collect.SrcHTTPProbe,
+}
+
+// progressTracker 扫描进度跟踪：按目标数 × 阶段权重折算 0~100 百分比并落库。
+// 阶段权重：子域名 30%、解析 15%、端口 20%、HTTP 15%、测绘 10%、入库 10%。
+// 每完成一个目标的某阶段推进 (该阶段权重/目标数)。
+type progressTracker struct {
+	st       *store.Store
+	runID    int64
+	total    int
+	cur      int
+	mu       sync.Mutex
+	done     float64 // 已累积的阶段权重
+	unit     map[string]float64
+}
+
+func newProgressTracker(st *store.Store, runID int64, total int) *progressTracker {
+	if total <= 0 {
+		total = 1
+	}
+	t := &progressTracker{st: st, runID: runID, total: total, unit: map[string]float64{}}
+	for _, w := range []struct {
+		name  string
+		wei   float64
+	}{{"sub", 30}, {"resolve", 15}, {"port", 20}, {"http", 15}, {"cyber", 10}, {"persist", 10}} {
+		t.unit[w.name] = w.wei / float64(total)
+	}
+	return t
+}
+
+// advance 推进某阶段的进度（每目标调用一次），stage 描述写入 run 记录。
+func (t *progressTracker) advance(stage string, phase string) {
+	t.mu.Lock()
+	t.done += t.unit[phase]
+	pct := int(t.done)
+	if pct > 99 {
+		pct = 99 // 收尾由 FinishRun 置 100
+	}
+	t.cur = pct
+	t.mu.Unlock()
+	_ = t.st.UpdateRunProgress(t.runID, pct, stage)
+}
+
+// setStage 仅更新阶段描述不动百分比（如「收集完成，入库中」）。
+func (t *progressTracker) setStage(stage string, pct int) {
+	t.mu.Lock()
+	t.cur = pct
+	t.mu.Unlock()
+	_ = t.st.UpdateRunProgress(t.runID, pct, stage)
+}
+
+// normalizeService 归一化服务名，保证同一资产在不同来源下生成一致的入库键：
+// - 大小写统一小写（Censys 返回 "HTTPS" 等大写形式）；
+// - "http/https" 用端口推断（80→http，443→https，其余端口 https 优先 http）；
+// - 空服务名按端口推断；
+// - 端口为 0（纯域名资产）时统一为空串。
+func normalizeService(service string, port int) string {
+	s := strings.ToLower(strings.TrimSpace(service))
+	switch s {
+	case "http", "https", "http/https", "https/http":
+		return collect.ServiceName(port)
+	case "":
+		if port > 0 {
+			return collect.ServiceName(port)
+		}
+		return ""
+	case "tcp":
+		return collect.ServiceName(port)
+	}
+	return s
+}
+
+// Scan 执行一次完整扫描：
+// 目标解析 → 子域名收集 → DNS 解析(泛解析过滤) → 端口扫描 → HTTP 探测 → FOFA → 入库 → 变动 diff。
+func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (*ScanSummary, error) {
+	started := time.Now()
+	targets := ParseTargets(proj.TargetsRaw, p.Cfg.MaxTargets)
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("项目无有效目标")
+	}
+	// CAS 抢占扫描权，防止同项目并发扫描。
+	ok, err := p.Store.UpdateProjectStatusCAS(proj.ID, "idle", "running")
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("该项目已有扫描正在进行")
+	}
+	runID, err := p.Store.CreateRun(proj.ID)
+	if err != nil {
+		_, _ = p.Store.UpdateProjectStatusCAS(proj.ID, "running", "idle")
+		return nil, err
+	}
+	summary := &ScanSummary{RunID: runID}
+	fail := func(err error) (*ScanSummary, error) {
+		_ = p.Store.FinishRun(runID, "error", err.Error(), 0, 0, 0, 0)
+		_ = p.Store.MarkProjectScanFinished(proj.ID, "error")
+		return nil, err
+	}
+	// panic 兜底：任一采集器/解析逻辑 panic 不能让项目永久卡在 running
+	//（running 状态下 CAS 抢占永远失败，无法再次触发扫描）。
+	// 恢复后按失败路径收尾：运行记录置 error、项目状态释放。
+	defer func() {
+		if r := recover(); r != nil {
+			fail(fmt.Errorf("扫描过程发生内部错误(panic): %v", r))
+		}
+	}()
+
+	opt := collect.Options{
+		HTTPTimeout:     p.Cfg.HTTPTimeout,
+		HTTPConcurrency: p.Cfg.HTTPConcurrency,
+		PortTimeout:     p.Cfg.PortTimeout,
+		PortConcurrency: p.Cfg.PortConcurrency,
+		DNSConcurrency:  p.Cfg.DNSConcurrency,
+		TopPorts:        collect.TopPorts,
+		Dictionary:      collect.DictLines(),
+		Progress:        func(msg string) { logLine(proj.Name, msg) },
+	}
+	var enabled []string
+	if proj.SourcesJSON != "" {
+		_ = json.Unmarshal([]byte(proj.SourcesJSON), &enabled)
+	}
+	if len(enabled) == 0 {
+		enabled = defaultSources
+	}
+	// 从设置表读取测绘平台凭据与外部工具路径/命令。
+	settings, err := p.Store.GetAllSettings()
+	if err != nil {
+		return fail(err)
+	}
+	setting := func(name string) string { return settings[name] }
+	collect.HookSources(setting)
+	keys := map[string]string{
+		"fofa_email":        setting("fofa_email"), // 兼容遗留配置（非空时走旧版 email:key 认证）
+		"fofa_key":          setting("fofa_key"),
+		"hunter_key":        setting("hunter_key"),
+		"quake_token":       setting("quake_token"),
+		"zoomeye_key":       setting("zoomeye_key"),
+		"censys_id":         setting("censys_id"),
+		"censys_secret":     setting("censys_secret"),
+		"shodan_key":        setting("shodan_key"),
+		"certspotter_token": setting("certspotter_token"),
+		"chinaz_key":        setting("chinaz_key"),
+		"intelx_key":        setting("intelx_key"),
+		"urlscan_key":       setting("urlscan_key"),
+	}
+	// 外部工具路径/命令（tool_*），子域名源与测绘源分别按需读取。
+	opt.Tools = map[string]string{}
+	for _, k := range []string{
+		collect.SetToolSubfinder, collect.SetToolNaabu, collect.SetToolHTTPx, collect.SetToolOneForAll,
+		collect.SetToolNmap,
+		"certspotter_token", "chinaz_key", "intelx_key", "urlscan_key",
+		collect.SetScreenshotEnable, collect.SetSensitiveEnable,
+	} {
+		if v := setting(k); v != "" {
+			opt.Tools[k] = v
+		}
+	}
+	// 截图目录（数据目录下 screenshots/）：开关开启时注入，httpx -screenshot 输出到此。
+	if collect.ScreenshotEnabled(opt) && p.DBPath != "" {
+		opt.ScreenshotDir = collect.EnsureScreenshotDir(filepath.Join(filepath.Dir(p.DBPath), "screenshots"))
+	}
+	toolCalls := 0
+	resolver := collect.NewDNSResolver(p.Cfg.DNSConcurrency, 5*time.Second)
+	prog := newProgressTracker(p.Store, runID, len(targets))
+	prog.setStage("开始扫描", 1)
+
+	logLine(proj.Name, fmt.Sprintf("开始扫描: 目标 %d 个, 启用源 %v", len(targets), enabled))
+	notify.Publish(notify.KindScan, proj.Name, "开始扫描: 目标 "+itoa(len(targets))+" 个")
+	// 跨目标汇合：key = host|ip|port|service（带服务归一化，多源命中合并去重）
+	merged := map[string]*model.Asset{}
+	merge := func(assets []*model.Asset) {
+		for _, as := range assets {
+			as.ProjectID = proj.ID
+			if as.Root == "" {
+				as.Root = guessRoot(as, targets)
+			}
+			as.Service = normalizeService(as.Service, as.Port)
+			k := as.Host + "|" + as.IP + "|" + itoa(as.Port) + "|" + as.Service
+			merged[k] = mergeAsset(merged[k], as)
+		}
+	}
+	for _, tgt := range targets {
+		if ctx.Err() != nil {
+			return fail(ctx.Err())
+		}
+		out := p.scanTarget(ctx, proj, tgt, enabled, opt, resolver, keys, prog)
+		toolCalls += len(enabled)
+		merge(out)
+	}
+	all := make([]*model.Asset, 0, len(merged))
+	for _, v := range merged {
+		all = append(all, v)
+	}
+	logLine(proj.Name, fmt.Sprintf("收集完成，共 %d 条资产，入库并对比变动", len(all)))
+	prog.setStage(fmt.Sprintf("入库对比变动（%d 条资产）", len(all)), 90)
+	result, err := p.persistAndDiff(proj, runID, all)
+	if err != nil {
+		notify.Publish(notify.KindScan, proj.Name, "扫描失败: "+err.Error())
+		return fail(err)
+	}
+	_ = p.Store.BumpScans(1)
+	_ = p.Store.BumpAssets(result.Total)
+	_ = p.Store.BumpEvents(result.Added + result.Removed + result.Changed)
+	_ = p.Store.BumpToolCalls(toolCalls)
+	_ = p.Store.MarkProjectScanFinished(proj.ID, "idle")
+	summary.Total, summary.Added, summary.Removed, summary.Changed = result.Total, result.Added, result.Removed, result.Changed
+	summary.Duration = time.Since(started)
+	summary.Message = fmt.Sprintf("扫描完成: 总资产 %d, 新增 %d, 移除 %d, 变更 %d, 耗时 %s",
+		result.Total, result.Added, result.Removed, result.Changed, summary.Duration.Round(time.Second))
+	logLine(proj.Name, summary.Message)
+	notify.Publish(notify.KindScan, proj.Name, summary.Message)
+	return summary, nil
+}

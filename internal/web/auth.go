@@ -1,0 +1,319 @@
+// auth.go 实现单账户登录与会话：固定用户名 zichan，首次启动自动生成随机
+// 字母数字密码（bcrypt 哈希落库 settings.auth_pass，明文仅打印一次到控制台）；
+// 会话为 HMAC-SHA256 签名 Cookie（密钥存 settings.auth_secret，修改密码后
+// 重新生成密钥即可作废全部旧会话）。无独立账户表，全部复用 settings 键值。
+package web
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "embed" // 登录页静态资源内嵌
+
+	"golang.org/x/crypto/bcrypt"
+
+	"zichan/internal/store"
+)
+
+//go:embed static/login.html
+var loginPage []byte
+
+const (
+	authUsername      = "zichan"         // 固定管理账户名（单账户部署）
+	settingAuthPass   = "auth_pass"      // settings 键：bcrypt 密码哈希
+	settingAuthSecret = "auth_secret"    // settings 键：会话签名密钥（hex）
+	sessionCookie     = "zichan_session" // 会话 Cookie 名
+	sessionTTL        = 12 * time.Hour   // 会话有效期
+	maxLoginFails     = 5                // 连续失败锁定阈值
+	loginLockDur      = time.Minute      // 锁定时长
+)
+
+// firstLoginBanner 首次生成密码时打印的醒目提示（{{ADDR}}/{{PASSWORD}} 由代码填充）。
+const firstLoginBanner = `
+==============================================================
+  首次启动已自动生成管理账户，请立即记录（明文仅显示这一次）：
+      用户名: zichan
+      密  码: {{PASSWORD}}
+  打开网页登录页（默认 http://{{ADDR}}/login）使用该账户登录。
+  忘记密码：删除数据库 settings 表 auth_pass 键（或整个 data 目录）
+  后重启，程序会重新生成随机密码并再次打印。
+==============================================================
+`
+
+// authManager 登录账户与会话状态（进程内单例，挂在 Server 上）。
+type authManager struct {
+	// sign 在每个请求上并发读 secret，changePassword 会热替换 secret：
+	// 用 RWMutex 区分读写，避免 []byte 并发读写数据竞争。
+	mu        sync.RWMutex
+	store     *store.Store
+	secret    []byte    // 会话签名密钥
+	failN     int       // 连续失败计数
+	lockUntil time.Time // 锁定截止时刻（零值 = 未锁定）
+}
+
+// newAuthManager 初始化认证：确保签名密钥存在；密码缺失时生成随机密码
+// 并醒目打印到控制台（仅首次）。addr 为监听地址，用于提示信息。
+func newAuthManager(st *store.Store, addr string) (*authManager, error) {
+	a := &authManager{store: st}
+	secret, err := st.GetSetting(settingAuthSecret)
+	if err != nil {
+		return nil, err
+	}
+	if secret == "" {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return nil, fmt.Errorf("生成会话密钥失败: %w", err)
+		}
+		secret = hex.EncodeToString(b)
+		if err := st.SetSetting(settingAuthSecret, secret); err != nil {
+			return nil, err
+		}
+	}
+	if a.secret, err = hex.DecodeString(secret); err != nil {
+		return nil, fmt.Errorf("会话密钥不合法: %w", err)
+	}
+	hash, err := st.GetSetting(settingAuthPass)
+	if err != nil {
+		return nil, err
+	}
+	if hash == "" {
+		pw, err := genPassword(14)
+		if err != nil {
+			return nil, err
+		}
+		h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+		if err != nil {
+			return nil, err
+		}
+		if err := st.SetSetting(settingAuthPass, string(h)); err != nil {
+			return nil, err
+		}
+		fmt.Print(strings.ReplaceAll(strings.ReplaceAll(firstLoginBanner,
+			"{{PASSWORD}}", pw), "{{ADDR}}", addr))
+	}
+	return a, nil
+}
+
+// genPassword 生成 n 位随机字母数字密码（剔除易混淆的 i/l/o/I/L/O/0/1）。
+func genPassword(n int) (string, error) {
+	const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("生成随机密码失败: %w", err)
+	}
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
+	}
+	return string(b), nil
+}
+
+// verify 校验登录密码；连续失败达到阈值临时锁定（防暴力破解）。
+func (a *authManager) verify(password string) (bool, string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lockUntil.After(time.Now()) {
+		return false, fmt.Sprintf("失败次数过多，已锁定 %d 秒",
+			int(time.Until(a.lockUntil).Seconds())+1)
+	}
+	hash, err := a.store.GetSetting(settingAuthPass)
+	if err != nil || hash == "" {
+		return false, "系统尚未初始化密码，请重启程序"
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+		a.failN++
+		if a.failN >= maxLoginFails {
+			a.lockUntil = time.Now().Add(loginLockDur)
+			a.failN = 0
+			return false, "密码错误次数过多，锁定 60 秒"
+		}
+		return false, fmt.Sprintf("密码错误（剩余 %d 次尝试）", maxLoginFails-a.failN)
+	}
+	a.failN = 0
+	return true, ""
+}
+
+// changePassword 修改密码并轮换会话密钥（全部旧会话立即失效）。
+func (a *authManager) changePassword(newPass string) error {
+	h, err := bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	if err := a.store.SetSetting(settingAuthPass, string(h)); err != nil {
+		return err
+	}
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return err
+	}
+	secret := hex.EncodeToString(b)
+	if err := a.store.SetSetting(settingAuthSecret, secret); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.secret, _ = hex.DecodeString(secret)
+	// 密码已更换：清空失败计数与锁定状态，避免旧密码的尝试残留影响新密码登录。
+	a.failN = 0
+	a.lockUntil = time.Time{}
+	a.mu.Unlock()
+	return nil
+}
+
+// sign 计算 unix 时间戳的会话签名（并发读走 RLock）。
+func (a *authManager) sign(ts int64) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	mac := hmac.New(sha256.New, a.secret)
+	fmt.Fprintf(mac, "zichan-session:%d", ts)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// token 签发 "<时间戳>:<签名>" 形态的会话令牌。
+func (a *authManager) token(ts int64) string {
+	return fmt.Sprintf("%d:%s", ts, a.sign(ts))
+}
+
+// checkToken 校验会话令牌（签名 + 有效期）。
+func (a *authManager) checkToken(tok string) bool {
+	parts := strings.SplitN(tok, ":", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	ts, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return false
+	}
+	t := time.Unix(ts, 0)
+	if time.Since(t) > sessionTTL || t.After(time.Now().Add(time.Minute)) {
+		return false
+	}
+	return hmac.Equal([]byte(a.sign(ts)), []byte(parts[1]))
+}
+
+// cookie 签发当前时刻的会话 Cookie。
+func (a *authManager) cookie() *http.Cookie {
+	return &http.Cookie{
+		Name:     sessionCookie,
+		Value:    a.token(time.Now().Unix()),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	}
+}
+
+// validRequest 校验请求 Cookie 中的会话令牌。
+func (a *authManager) validRequest(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return a.checkToken(c.Value)
+}
+
+// allowPath 无需登录即可访问的路径：登录页、静态样式/脚本、登录/登出接口。
+// 静态资源（style.css / app.js / diff.js）不含敏感信息且需保证页面可整体加载，统一放行。
+// 教训（v5.5.1）：新增 embed 静态资源必须同步加入白名单，否则匿名请求被 302 成登录页 HTML。
+func allowPath(p string) bool {
+	switch p {
+	case "/login", "/style.css", "/app.js", "/diff.js", "/favicon.ico",
+		"/api/auth/login", "/api/auth/logout":
+		return true
+	}
+	return false
+}
+
+// authMiddleware 登录门禁：未登录时 API 返回 401 JSON、页面 302 到 /login。
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if allowPath(r.URL.Path) || s.Auth == nil || s.Auth.validRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeErr(w, http.StatusUnauthorized, "未登录或会话已过期")
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusFound)
+	})
+}
+
+// handleLoginPage GET /login —— 登录页（已登录则直接跳主页）。
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	if s.Auth != nil && s.Auth.validRequest(r) {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(loginPage)
+}
+
+// handleLogin POST /api/auth/login  body: {"password": "..."}
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.Auth == nil {
+		writeErr(w, 500, "认证模块不可用")
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	ok, msg := s.Auth.verify(body.Password)
+	if !ok {
+		writeErr(w, 401, msg)
+		return
+	}
+	http.SetCookie(w, s.Auth.cookie())
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// handleLogout POST /api/auth/logout —— 清除会话 Cookie（服务端令牌按时间自然过期）。
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// handleChangePassword POST /api/auth/password  body: {"old": "...", "new": "..."}
+// 修改成功后轮换会话密钥：其他已登录会话全部失效，当前请求换发新 Cookie。
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if s.Auth == nil {
+		writeErr(w, 500, "认证模块不可用")
+		return
+	}
+	var body struct {
+		Old string `json:"old"`
+		New string `json:"new"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if len(body.New) < 8 || len(body.New) > 128 {
+		writeErr(w, 400, "新密码长度需在 8~128 位之间")
+		return
+	}
+	if ok, msg := s.Auth.verify(body.Old); !ok {
+		writeErr(w, 401, "当前密码校验失败: "+msg)
+		return
+	}
+	if err := s.Auth.changePassword(body.New); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	http.SetCookie(w, s.Auth.cookie())
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}

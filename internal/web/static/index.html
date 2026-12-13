@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>zichan 资产收集与监控</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">🛰️ zichan <span class="sub">资产收集与变动监控</span></div>
+  <nav>
+    <a href="#/dashboard" data-nav="dashboard">仪表盘</a>
+    <a href="#/projects" data-nav="projects">项目</a>
+    <a href="#/events" data-nav="events">变动事件</a>
+    <a href="#/diff" data-nav="diff">对比</a>
+    <a href="#/settings" data-nav="settings">设置</a>
+    <a href="#" onclick="logout();return false">退出</a>
+  </nav>
+</header>
+<main id="app"></main>
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+<script src="projects.js"></script>
+<script src="detail.js"></script>
+<script src="diff.js"></script>
+</body>
+</html>

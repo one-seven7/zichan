@@ -1,0 +1,29 @@
+# ---- 运行时数据（含 SQLite 库，settings 表存平台 Key，严禁提交）----
+data/
+logs/
+
+# ---- 本地配置（含可能的个性化配置；模板见 config.example.yaml）----
+config.yaml
+
+# ---- 构建产物 ----
+*.exe
+*.exe~
+zichan
+/dist/
+
+# ---- AI 协作元数据（项目知识库，仅本地保留）----
+.clinerules
+memory/
+
+# ---- 临时 / 测试产物 ----
+tmp/
+tmp_*
+*.tmp
+*.log
+*.db
+*.db-shm
+*.db-wal
+
+# ---- IDE ----
+.idea/
+.vscode/

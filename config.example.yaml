@@ -1,0 +1,19 @@
+# zichan 配置模板：复制本文件为 config.yaml 后按需修改；所有项均有内置默认值，可不配置直接运行。
+# 平台凭据（FOFA/Hunter/Quake 等 Key）不写在这里——启动后在网页「设置」页填入，落库 SQLite（data/zichan.db，已被 .gitignore 排除）。
+
+server:
+    host: 127.0.0.1    # 监听地址
+    port: 9447         # 监听端口（环境变量 ZICHAN_PORT 优先）
+database:
+    path: data/zichan.db
+scan:
+    http_timeout_sec: 8
+    http_concurrency: 20
+    port_timeout_ms: 1200
+    port_concurrency: 300
+    dns_concurrency: 20
+    max_targets_per_proj: 50
+log:
+    level: info
+    dir: logs
+    filename: zichan.log

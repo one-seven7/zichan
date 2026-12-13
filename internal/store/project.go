@@ -1,0 +1,163 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"zichan/internal/model"
+)
+
+// ErrNotFound 表示目标记录不存在。
+var ErrNotFound = errors.New("记录不存在")
+
+// 通用扫描列。
+const projectCols = `id,name,remark,targets_raw,sources_json,interval_min,status,last_scan_at,created_at,updated_at`
+
+func scanProject(row interface{ Scan(...any) error }) (*model.Project, error) {
+	var p model.Project
+	var lastScan, created, updated sql.NullString
+	if err := row.Scan(&p.ID, &p.Name, &p.Remark, &p.TargetsRaw, &p.SourcesJSON,
+		&p.IntervalMin, &p.Status, &lastScan, &created, &updated); err != nil {
+		return nil, err
+	}
+	if lastScan.Valid && lastScan.String != "" {
+		if t, e := time.Parse(time.RFC3339, lastScan.String); e == nil {
+			p.LastScanAt = &t
+		}
+	}
+	p.CreatedAt = mustTime(created)
+	p.UpdatedAt = mustTime(updated)
+	return &p, nil
+}
+
+func mustTime(s sql.NullString) time.Time {
+	if s.Valid && s.String != "" {
+		if t, err := time.Parse(time.RFC3339, s.String); err == nil {
+			return t
+		}
+	}
+	return time.Now()
+}
+
+func fmtTime(t time.Time) string { return t.Local().Format(time.RFC3339) }
+
+// CreateProject 新建项目。
+func (s *Store) CreateProject(p *model.Project) error {
+	now := time.Now()
+	p.CreatedAt, p.UpdatedAt = now, now
+	if p.Status == "" {
+		p.Status = "idle"
+	}
+	if p.SourcesJSON == "" {
+		p.SourcesJSON = "[]"
+	}
+	_, err := s.db.Exec(`INSERT INTO projects(`+projectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Remark, p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.Status, nil, fmtTime(now), fmtTime(now))
+	if err != nil {
+		return fmt.Errorf("创建项目失败: %w", err)
+	}
+	return nil
+}
+
+// UpdateProject 更新项目可编辑字段。
+func (s *Store) UpdateProject(p *model.Project) error {
+	p.UpdatedAt = time.Now()
+	_, err := s.db.Exec(`UPDATE projects SET name=?, remark=?, targets_raw=?, sources_json=?, interval_min=?, status=?, updated_at=? WHERE id=?`,
+		p.Name, p.Remark, p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.Status, fmtTime(p.UpdatedAt), p.ID)
+	return err
+}
+
+// MarkProjectScanFinished 扫描结束后回写状态与时间。
+func (s *Store) MarkProjectScanFinished(projectID, status string) error {
+	_, err := s.db.Exec(`UPDATE projects SET status=?, last_scan_at=?, updated_at=? WHERE id=?`,
+		status, fmtTime(time.Now()), fmtTime(time.Now()), projectID)
+	return err
+}
+
+// GetProject 按 ID 查询项目。
+func (s *Store) GetProject(id string) (*model.Project, error) {
+	row := s.db.QueryRow(`SELECT `+projectCols+` FROM projects WHERE id=?`, id)
+	p, err := scanProject(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+// GetProjectByName 按名称查询项目（用于唯一性校验）。
+func (s *Store) GetProjectByName(name string) (*model.Project, error) {
+	row := s.db.QueryRow(`SELECT `+projectCols+` FROM projects WHERE name=?`, name)
+	p, err := scanProject(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+// ListProjects 返回全部项目（按创建时间倒序）。
+func (s *Store) ListProjects() ([]*model.Project, error) {
+	rows, err := s.db.Query(`SELECT ` + projectCols + ` FROM projects ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.Project
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// DeleteProject 删除项目及其关联数据（资产/事件/运行记录）。
+func (s *Store) DeleteProject(id string) error {
+	for _, stmt := range []string{
+		`DELETE FROM assets WHERE project_id=?`,
+		`DELETE FROM asset_events WHERE project_id=?`,
+		`DELETE FROM scan_runs WHERE project_id=?`,
+		`DELETE FROM projects WHERE id=?`,
+	} {
+		if _, err := s.db.Exec(stmt, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpdateProjectStatusCAS 以 CAS 方式抢占扫描权：仅当状态非 running 时置为 running。
+// 返回 true 表示抢占成功。
+func (s *Store) UpdateProjectStatusCAS(id, from, to string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE projects SET status=?, updated_at=? WHERE id=? AND status=?`,
+		to, fmtTime(time.Now()), id, from)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ResetStuckScans 启动时复位异常中断的扫描状态：程序崩溃/断电/panic 兜底失败
+// 可能把项目卡在 running（CAS 抢占永远失败、无法再次扫描），scan_runs 也永远 running。
+// 正常重启时库中无 running 状态，本操作为幂等空操作。返回复位的项目数。
+func (s *Store) ResetStuckScans() (int, error) {
+	now := fmtTime(time.Now())
+	res, err := s.db.Exec(`UPDATE projects SET status='idle', updated_at=? WHERE status='running'`, now)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	_, _ = s.db.Exec(`UPDATE scan_runs SET status='error', finished_at=?, message='程序重启，扫描中断' WHERE status='running'`, now)
+	return int(n), nil
+}
+
+// CountProjects 返回项目总数。
+func (s *Store) CountProjects() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&n)
+	return n, err
+}
