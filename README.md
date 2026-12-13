@@ -1,0 +1,201 @@
+# zichan — 资产收集与变动监控平台
+
+zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创建项目、输入主域名 / IP，自动完成子域名枚举、DNS 解析、端口扫描、HTTP 指纹识别与网络空间测绘查询，持续跟踪资产变动（新增 / 移除 / 变更 / 重新上线），并支持按主域名分页导出 Excel。
+
+## 功能特性
+
+- **项目化管理**：多项目隔离，每个项目独立目标、采集源、定时重扫周期
+- **多源收集**（可在项目里按需勾选）：
+  - 子域名：`subfinder`（外部工具 + 内置 DoH 兜底）、`crtsh` 证书透明度、`dnsbrute` 内置字典爆破
+  - 解析与端口：`resolve`（DNS 解析 + 泛解析过滤）、`portscan`（内置 TCP 扫描）、`naabu`（外部工具，存在时自动启用）
+  - HTTP 探测：`httpx`（内置实现 + 外部 projectdiscovery httpx 自动识别，提取标题 / Server / 状态码 / CDN 疑似；标题自动识别 UTF-8 / GBK / Big5 编码，避免中文乱码）
+  - 网络空间测绘：`fofa`、`hunter`（鹰图）、`quake`（360 Quake）、`zoomeye`（知道创宇）、`censys`、`shodan`
+- 子域情报源：`crtsh`、`certspotter`、`chinaz`（站长之家）、`intelx`、`urlscan.io`
+  - 子域名收集：`oneforall`（外部 OneForAll 工具，PATH 中存在时启用）
+- **变动监控**：每轮扫描与上轮对比，产生 `first_seen` / `removed` / `changed` / `back` 事件流；支持项目级定时重扫。资产列表 / Excel 按「最近一轮变动」标色：变更 / 下线标红，新增 / 重新上线标绿
+- **CDN / 负载均衡识别**：内置厂商网段（Cloudflare / Fastly / Akamai / CloudFront / Imperva / 网宿 / 腾讯云 / 阿里云 / 百度 / 火山引擎）+ CNAME 关键字 + 同主机多 IP 判定 + HTTP 响应头（CF-RAY 等）四层启发式，命中的资产打 CDN 标签
+- **实时进度**：WebSocket（`/api/ws`）推送扫描日志、资产变动事件、扫描状态，前端右下角浮窗实时展示，断线自动重连
+- **Excel 导出**：完整明细（「汇总」+「域名汇总」+ 按输入主域名一一对应的分页 sheet，变动行标色）与**仅域名**（一行一个域名，多 IP / 多端口逗号合并）两种视图，导出时二选一
+- **资产按域名聚合**：列表默认一行一个域名，多 IP / 多端口合并展示（过多时截断 +`+N`，鼠标悬停显示全部），可一键切回明细视图
+- **批量导入手工资产**：项目详情页「批量导入」按钮粘贴任意来源（其他工具 / 测绘平台导出）的域名清单——域名 / IP / URL / `host:port` 混排，换行 / 逗号 / 分号分隔均可；域名自动尝试解析补 IP，泛解析子域自动过滤，重复资产幂等（仅刷新在线时间），导入来源标记为 `import`，单次上限 5000 条
+- **事件按域名聚合**：事件页与仪表盘「最近变动事件」默认一行一个域名，多 IP / 多端口合并、类型标签组合（新增 / 上线 / 变更 / 下线），多条变动的详情合并悬浮展示（过多时截断 +`+N`），可一键切回逐条明细
+- **事件流**：支持按项目与事件类型（新增 / 下线 / 变更 / 上线）双重筛选，资产拆分为域名 / IP / 端口三列
+- **仪表盘**：今日扫描数、资产数、事件数、近 7 日工作量趋势
+- **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
+
+## 快速开始
+
+### 环境要求
+
+- Go 1.22+（开发环境为 Go 1.26）
+- 可选外部工具（存在则自动增强，不存在自动降级内置实现）：`subfinder`、`naabu`、`httpx`（projectdiscovery 版）、`OneForAll`
+
+### 构建与运行
+
+```bash
+# 构建
+go build -o zichan.exe ./cmd/zichan
+
+# 运行（默认读取当前目录 config.yaml，不存在时自动生成默认配置）
+./zichan.exe
+
+# 指定配置文件
+./zichan.exe -config /path/to/config.yaml
+```
+
+启动后访问 `http://127.0.0.1:9447`（以启动日志打印的实际地址为准）。
+
+首次运行自动创建：
+
+```
+config.yaml      # 默认配置文件（模板见仓库根目录 config.example.yaml）
+data/zichan.db   # SQLite 数据库（项目/资产/平台 Key 全部在这里，已被 .gitignore 排除，严禁提交或外传）
+logs/zichan.log  # 运行日志
+```
+
+### 登录认证（单账户）
+
+首次启动自动生成随机管理账户并**醒目打印在控制台**（明文仅显示这一次），用户名固定为 `zichan`：
+
+```
+==============================================================
+  首次启动已自动生成管理账户，请立即记录（明文仅显示这一次）：
+      用户名: zichan
+      密  码: xxxxxxxx
+  ...
+==============================================================
+```
+
+- 未登录访问页面自动跳转登录页，API 返回 401；会话有效期 12 小时
+- 连续 5 次密码错误锁定 60 秒（防暴力破解）
+- 密码仅以 bcrypt 哈希存于数据库 settings 表，明文不落盘
+- 设置页可修改密码（修改成功后其他已登录会话全部失效）；导航栏「退出」清除本地会话
+- **忘记密码**：删除数据库 `settings` 表的 `auth_pass` 键（或删除整个 `data/` 目录）后重启，程序会重新生成随机密码并打印
+
+### 在线更新
+
+设置页「版本更新」面板：检查 GitHub 最新 Release → 后台下载更新包（直连失败自动切换镜像源，带停滞看门狗）→ 自动热替换本程序（旧版备份为 `zichan.exe.old`）→ 重启程序生效。
+
+> 发布约定：为仓库打 `vX.Y.Z` tag 并上传 `zichan_<版本>_windows_amd64.zip`（包内含对应 exe）即可被在线更新识别。程序内的源仓库地址在 `internal/update/update.go` 的 `Repo` 常量，上传 GitHub 后需改成真实仓库（owner/repo）。
+
+### 配置说明（config.yaml）
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 9447
+database:
+  path: data/zichan.db
+scan:
+  http_timeout_sec: 8      # HTTP 探测超时
+  http_concurrency: 20     # HTTP 探测并发
+  port_timeout_ms: 1200    # 端口连接超时（毫秒）
+  port_concurrency: 300    # 端口扫描并发
+  dns_concurrency: 20      # DNS 解析并发
+  max_targets_per_proj: 50 # 单项目最大目标数
+log:
+  level: info
+  dir: logs
+  filename: zichan.log
+```
+
+环境变量覆盖（便于容器化部署）：`ZICHAN_HOST`、`ZICHAN_PORT`。
+
+### 平台凭据配置
+
+在网页端「设置」页配置（存储于数据库 settings 表，无需改配置文件）：
+
+| 配置项 | 说明 |
+|---|---|
+| `fofa_key` | FOFA API Key（新版 API 仅需 key，无需邮箱；旧 `fofa_email` 已废弃并在保存设置时自动清理） |
+| `hunter_key` / `quake_token` / `zoomeye_key` | 鹰图 / 360 Quake / ZoomEye 凭据 |
+| `censys_id` / `censys_secret` | Censys Basic 认证对 |
+| `shodan_key` | Shodan API Key（免费账户无 host/search 权限） |
+| `certspotter_token` / `chinaz_key` / `intelx_key` / `urlscan_key` | 各子域情报源凭据（certspotter / urlscan 匿名即可用，配 key 提升配额） |
+| `tool_subfinder` / `tool_naabu` / `tool_httpx` / `tool_oneforall` | 外部工具路径或完整命令，留空自动从 PATH 检测；支持 `python D:\tools\x.py {{target}}` 形式（Python 工具，`{{target}}` 为目标占位符），路径可指定目录位置 |
+
+除手动填写路径外，设置页「外部工具管理」支持在线下载：subfinder / naabu / httpx 从 GitHub Release 下载 Windows 版并解压安装到 `data/tools/`（直连失败自动切换镜像源），OneForAll 下载源码包；点「启用」即把安装路径写入上述配置项，扫描时立即生效。
+
+未配置的平台在扫描时自动跳过并在日志中提示，不影响其他源。各平台 Key 填写后可点输入框旁的「✅ 验证此 Key」在线验证（设置页会先自动保存再验证）：验证通过显示配额/套餐信息；Key 无效显示平台拒绝原因。OneForAll 无需配置，可在设置页指定路径/命令或在线下载后一键启用，也可把 `oneforall` 可执行文件（或 `oneforall.py`）放入 PATH 自动启用。
+
+## 使用流程
+
+1. **创建项目**：填写项目名、备注、目标（主域名 / IP，逗号或换行分隔）、勾选采集源、设置定时重扫间隔（分钟，0 为手动）
+2. **触发扫描**：项目卡片或详情页点击「立即扫描」；同一项目同时只允许一个扫描在跑
+3. **观察实时进度**：页面右下角「📡 实时进度」浮窗逐条展示扫描日志与变动事件
+4. **查看资产与事件**：资产列表默认按域名聚合（多 IP / 多端口合并，悬停查看全部），可切换明细视图；事件流同样默认按域名聚合（一行一个域名、多 IP / 多端口合并），支持按项目与类型双重过滤，可切回逐条明细
+5. **导出 Excel**：项目页或详情页下载，「完整明细」（一行一条 域名+IP+端口，含变动标色与域名汇总 sheet）或「仅域名」（一行一个域名）二选一
+
+## REST API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/dashboard` | 仪表盘统计 |
+| GET / POST | `/api/projects` | 项目列表 / 创建 |
+| GET / PUT / DELETE | `/api/projects/{id}` | 项目详情 / 更新 / 删除 |
+| POST | `/api/projects/{id}/scan` | 触发扫描 |
+| GET | `/api/projects/{id}/runs` | 扫描历史 |
+| GET | `/api/projects/{id}/assets` | 资产列表（`?agg=1` 按域名聚合） |
+| POST | `/api/projects/{id}/assets/import` | 批量导入手工资产（body `{"raw":"域名/IP/URL 混排文本"}`） |
+| GET | `/api/projects/{id}/events` | 事件列表，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
+| GET | `/api/projects/{id}/export` | 导出 Excel（`?type=domains` 仅域名视图） |
+| GET | `/api/events` | 全局事件流，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
+| GET | `/api/ws` | WebSocket 实时进度推送 |
+| GET / PUT | `/api/settings` | 平台凭据读写 |
+| GET | `/api/tools` | 外部工具列表（安装 / 启用状态 + 下载任务） |
+| POST | `/api/tools/download/{name}` | 后台下载安装外部工具（subfinder / naabu / httpx / oneforall） |
+| GET | `/api/tools/status` | 下载任务状态快照 |
+| POST | `/api/tools/enable/{name}` | 启用已安装工具（写入 tool_* 配置） |
+| POST | `/api/settings/verify` | 在线验证平台 Key（`{"name":"fofa_key"}`，keys 可选） |
+| GET | `/login` | 登录页（未登录访问任意页面自动跳转至此） |
+| POST | `/api/auth/login` | 登录（`{"password":"..."}`，成功签发会话 Cookie） |
+| POST | `/api/auth/logout` | 退出登录 |
+| POST | `/api/auth/password` | 修改密码（`{"old":"...","new":"..."}`，其他会话全部失效） |
+| GET | `/api/update/check` | 检查 GitHub 最新 Release（返回是否有新版本与更新说明） |
+| POST | `/api/update/apply` | 后台执行在线更新（下载 + 热替换，重启生效） |
+| GET | `/api/update/status` | 当前版本与最近一次更新任务状态 |
+
+WebSocket 消息格式（JSON）：
+
+```json
+{"ts": "16:37:41", "kind": "log", "project": "demo", "message": "开始扫描: 目标 1 个"}
+```
+
+`kind` 取值：`log`（扫描日志）、`event`（资产变动事件）、`scan`（扫描状态）。
+
+## 项目结构
+
+```
+zichan/
+├── cmd/zichan/          # 程序入口（配置加载、调度器、HTTP 服务、优雅退出）
+├── internal/
+│   ├── model/           # 数据模型（Project / Asset / ScanRun / AssetEvent / Setting）
+│   ├── store/           # SQLite 存储层（modernc.org/sqlite 纯 Go 驱动，无 cgo）
+│   ├── config/          # YAML 配置 + 环境变量覆盖
+│   ├── collect/         # 采集器（注册表模式，每个源一个文件）
+│   ├── engine/          # 扫描流水线、目标解析、变动 diff、定时调度
+│   ├── notify/          # 进程内广播总线（WebSocket 实时推送后端）
+│   ├── export/          # Excel 导出（excelize）
+│   ├── tools/           # 外部工具在线下载安装 + 平台 Key 在线验证
+│   ├── update/          # 程序自身在线更新（GitHub Release 检查、下载、热替换）
+│   └── web/             # REST API + WebSocket + 单账户登录 + 内嵌静态页
+│       └── static/      # 前端单页（原生 HTML/CSS/JS，暗色主题，无框架）
+├── docs/                # 功能增强记录
+└── memory/              # 开发上下文与决策记录
+```
+
+## 架构要点
+
+- **采集器注册表**：所有采集器在 `collect` 包 `init()` 中注册，引擎按项目勾选的源名称分发
+- **双轨工具策略**：外部工具（subfinder / naabu / httpx / OneForAll）先做 PATH 探测与身份校验，可用则调用，否则回退内置 Go 实现
+- **泛解析过滤**：DNS 解析阶段用随机子域名探测泛解析 IP 集合，命中即丢弃，避免 wildcard 污染
+- **变动 diff**：资产以 `(host, ip, port, service)` 为业务键，扫描结束与上轮对比生成事件；同轮多源结果合并 source 标签（如 `portscan,httpx`）
+- **扫描互斥**：同一项目并发扫描用数据库 CAS 抢占 `status=running` 防重入
+- **通知总线**：扫描过程消息发布到 `internal/notify` 广播总线，WebSocket 订阅转发；订阅者缓冲满时丢弃消息，不阻塞扫描
+- **优雅退出**：捕获 SIGINT/SIGTERM，HTTP 5 秒优雅关停
+
+## 已知限制
+
+- 平台测绘源（FOFA / Hunter / Quake / ZoomEye）受各平台 API 配额与查询语法限制
+- OneForAll 扫描较慢（内置 10 分钟超时），大目标建议单独项目跑
+- Windows 下端口扫描用 TCP connect 方式（管理员权限最稳）；SYN 扫描依赖外部 naabu

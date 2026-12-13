@@ -1,0 +1,118 @@
+package collect
+
+import (
+	"bufio"
+	"context"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"zichan/internal/model"
+)
+
+// NaabuCollector naabu 端口扫描采集器。
+// 优先调用外部 naabu（-json），未安装时降级为内置 TCP 扫描。
+type NaabuCollector struct{}
+
+// Name 实现 Collector。
+func (n *NaabuCollector) Name() string { return SrcNaabu }
+
+// naabuJSON naabu -json 输出结构。
+type naabuJSON struct {
+	Host    string `json:"host"`
+	IP      string `json:"ip"`
+	Port    int    `json:"port"`
+}
+
+// Collect 实现 Collector。与内置 portscan 行为一致，仅实现不同。
+func (n *NaabuCollector) Collect(ctx context.Context, proj *model.Project, tgt *Target, opt Options) ([]*model.Asset, error) {
+	if len(tgt.IPs) == 0 {
+		return nil, nil
+	}
+	path, _ := opt.ToolPath(SetToolNaabu)
+	if path == "" {
+		path = LookPath("naabu")
+	}
+	if path == "" {
+		// 降级：直接复用内置扫描器，结果与本采集器语义一致。
+		ps := &PortScanCollector{}
+		return ps.Collect(ctx, proj, tgt, opt)
+	}
+	var assets []*model.Asset
+	for _, ip := range tgt.IPs {
+		ports, err := n.scanOne(ctx, path, ip, opt)
+		if err != nil {
+			opt.Logf("[naabu] %s 扫描失败，降级内置扫描: %v", ip, err)
+			ps := &PortScanCollector{}
+			sub, _ := ps.Collect(ctx, proj, &Target{Raw: ip, Root: tgt.Root, IsIP: true, Host: ip, IPs: []string{ip}}, opt)
+			assets = append(assets, sub...)
+			continue
+		}
+		for _, port := range ports {
+			a := newBaseAsset(proj.ID, tgt.Root)
+			if tgt.IsIP {
+				a.Host = tgt.Root
+			}
+			a.IP = ip
+			a.Port = port
+			a.Service = ServiceName(port)
+			a.Source = SrcNaabu
+			assets = append(assets, a)
+		}
+		opt.Logf("[naabu] %s 开放 %d 个端口", ip, len(ports))
+	}
+	return assets, nil
+}
+
+// scanOne 用 naabu 扫描单个 IP。
+func (n *NaabuCollector) scanOne(ctx context.Context, path, ip string, opt Options) ([]int, error) {
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	portArg := portListArg(opt.TopPorts)
+	args := []string{"-host", ip, "-p", portArg, "-json", "-silent"}
+	cmd := exec.CommandContext(cctx, path, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	var ports []int
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var nj naabuJSON
+		if jsonErr := jsonUnmarshal(line, &nj); jsonErr == nil && nj.Port > 0 {
+			ports = append(ports, nj.Port)
+			continue
+		}
+		// 兼容纯文本输出 "IP:PORT"
+		if i := strings.LastIndex(line, ":"); i >= 0 {
+			if p, e := strconv.Atoi(line[i+1:]); e == nil {
+				ports = append(ports, p)
+			}
+		}
+	}
+	if err := cmd.Wait(); err != nil && cctx.Err() == nil {
+		return ports, err
+	}
+	return dedupPorts(ports), nil
+}
+
+// portListArg 把端口列表转为 naabu -p 参数。
+func portListArg(ports []int) string {
+	if len(ports) == 0 {
+		return "top-100"
+	}
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, strconv.Itoa(p))
+	}
+	return strings.Join(parts, ",")
+}

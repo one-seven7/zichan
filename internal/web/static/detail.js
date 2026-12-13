@@ -1,0 +1,341 @@
+/* zichan 前端：项目详情（资产列表 + 扫描记录 + 标签备注 + 扫描进度） */
+
+let detail = { showRemoved: false, view: 'agg', tag: '' };
+let progressTimer = null;
+
+/* viewProjectDetail 项目详情入口（hash 路由 #/project/<id>）。
+   此前详情页不写 hash：从项目列表进入时 URL 仍是 #/projects，
+   点「← 返回」时 hash 没有变化、不触发 hashchange，返回按钮毫无反应。
+   现在进入详情即写 hash（同页直达/刷新则直接渲染），返回按钮与浏览器后退都能回到列表。 */
+async function viewProjectDetail(id) {
+  detail = { id, showRemoved: false, view: 'agg', tag: '' };
+  const target = '#/project/' + id;
+  if (location.hash === target) {
+    await renderDetail(id, '', '');
+  } else {
+    location.hash = target; // 触发 hashchange → render → 再次进入本函数（hash 已匹配）渲染详情
+  }
+}
+
+/* joinSlice 列表截断展示：超过 n 个显示 +N 角标，鼠标悬停（title）显示全部 */
+function joinSlice(arr, n, sep) {
+  sep = sep || ', ';
+  if (!arr || !arr.length) return '-';
+  const shown = arr.slice(0, n).join(sep);
+  const rest = arr.length - n;
+  const label = rest > 0 ? `${shown}${sep}+${rest}` : shown;
+  return `<span class="clip" title="${esc(arr.join(sep))}">${esc(label)}</span>`;
+}
+
+/* titleClip 标题截断：单条超 30 字符省略号截断，多条合并展示（悬停 title 显示全部） */
+function titleClip(titles) {
+  if (!titles || !titles.length) return '-';
+  const full = titles.join(' | ');
+  const parts = titles.map((t) => (t.length > 30 ? t.slice(0, 30) + '…' : t));
+  let label = parts.join(' | ');
+  if (label.length > 60) label = label.slice(0, 60) + '…';
+  return `<span class="clip" title="${esc(full)}">${esc(label)}</span>`;
+}
+
+/* changeRowClass 变动行标色：变更/下线红，新增/上线绿，无变动不着色 */
+function changeRowClass(t) {
+  if (t === 'changed' || t === 'removed') return 'row-changed';
+  if (t === 'first_seen' || t === 'back') return 'row-new';
+  return '';
+}
+
+function changeTag(t) {
+  const map = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线' };
+  return map[t] ? `<span class="tag ${esc(t)}">${map[t]}</span>` : '<span class="muted">-</span>';
+}
+
+/* screenshotCell 截图查看单元格：有截图时渲染 📷 链接（新窗口查看，登录门禁内静态服务）。 */
+function screenshotCell(a) {
+  if (!a.screenshot) return '';
+  return `<a class="link" title="查看截图" target="_blank" href="/screenshots/${esc(a.screenshot)}">📷</a>`;
+}
+
+/* tagsCell 标签单元格：标签串渲染 + 编辑按钮。aid 取聚合主记录或明细行 ID。 */
+function tagsCell(a, isAgg) {
+  const tags = isAgg ? (a.tags || []).join(',') : (a.tags || '');
+  const note = a.note || '';
+  const chips = tags ? tags.split(',').filter(Boolean).map((t) => `<span class="tag cdn" style="margin-right:4px">${esc(t)}</span>`).join('') : '';
+  const noteTip = note ? ` title="${esc(note)}"` : '';
+  const noteMark = note ? '📝' : '';
+  return `${chips}<span class="muted"${noteTip}>${noteMark}</span>
+    <a class="link" style="font-size:12px;margin-left:4px" onclick="showTagEdit(${a.id},'${esc(tags)}','${esc(note)}')">✏️</a>`;
+}
+
+async function renderDetail(id, q, root) {
+  const params = new URLSearchParams({ limit: '500' });
+  if (q) params.set('q', q);
+  if (root) params.set('root', root);
+  if (detail.tag) params.set('tag', detail.tag);
+  if (detail.showRemoved) params.set('active', '0');
+  const agg = detail.view === 'agg';
+  if (agg) params.set('agg', '1');
+  const [p, assets, runs] = await Promise.all([
+    api('/api/projects/' + id),
+    api(`/api/projects/${id}/assets?` + params.toString()),
+    api(`/api/projects/${id}/runs?limit=20`),
+  ]);
+  // 扫描进行中：启动进度轮询（3s），结束自动刷新；未在扫描则停止轮询。
+  clearInterval(progressTimer);
+  progressTimer = null;
+  let progressHTML = '';
+  if (p.status === 'running') {
+    const latest = runs.find((r) => r.status === 'running');
+    const pct = latest ? (latest.progress || 0) : 0;
+    const stage = latest && latest.stage ? esc(latest.stage) : '准备中…';
+    progressHTML = `<div class="panel" style="margin-bottom:16px;padding:12px 16px">
+      <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+        <span>⏳ 扫描进行中：${stage}</span><b>${pct}%</b></div>
+      <div style="background:var(--bg);border-radius:4px;height:8px;overflow:hidden">
+        <div style="width:${pct}%;height:100%;background:var(--accent);transition:width .6s"></div></div></div>`;
+    progressTimer = setInterval(async () => {
+      try {
+        const rs = await api(`/api/projects/${id}/runs?limit=1`);
+        const cur = (rs || []).find((r) => r.status === 'running');
+        if (!cur) { clearInterval(progressTimer); progressTimer = null; await renderDetail(id, q, root); return; }
+        const bar = $('#progPct'), fill = $('#progFill'), st = $('#progStage');
+        if (bar) bar.textContent = (cur.progress || 0) + '%';
+        if (fill) fill.style.width = (cur.progress || 0) + '%';
+        if (st) st.textContent = cur.stage || '进行中…';
+      } catch {}
+    }, 3000);
+  }
+  const items = assets.items || [];
+  const roots = [...new Set(items.map((a) => a.root || '未归属'))];
+  const allTags = assets.tags || [];
+  let rows;
+  if (agg) {
+    rows = items.map((a) => `<tr class="${changeRowClass(a.last_change_type)}">
+      <td class="mono" title="${esc(a.host || a.ip || '')}">${hostLink(a)} ${screenshotCell(a)}</td>
+      <td class="mono">${joinSlice(a.ips, 3)}</td>
+      <td>${joinSlice(a.ports, 6, ',')}</td>
+      <td>${joinSlice(a.services, 3)}</td>
+      <td class="wrap" style="max-width:220px" title="${esc((a.titles || []).join(' | '))}">${titleClip(a.titles)}</td>
+      <td class="clip" title="${esc(a.fingerprint || '')}">${esc((a.fingerprint || '').slice(0, 40)) || '-'}</td>
+      <td>${tagsCell(a, true)}</td>
+      <td>${a.status_code || '-'}</td>
+      <td>${a.cdn ? '<span class="tag cdn">CDN</span>' : ''}</td>
+      <td class="muted">${esc(a.source) || '-'}</td>
+      <td class="muted">${fmtTime(a.first_seen_at)}</td>
+      <td class="muted">${fmtTime(a.last_seen_at)}</td>
+      <td>${a.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
+      <td>${changeTag(a.last_change_type)}</td>
+    </tr>`).join('');
+  } else {
+    rows = items.map((a) => `<tr class="${changeRowClass(a.last_change_type)}">
+      <td class="mono" title="${esc(a.host || a.ip || '')}">${hostLink(a)} ${screenshotCell(a)}</td>
+      <td class="mono">${esc(a.ip) || '-'}</td>
+      <td>${a.port || '-'}</td>
+      <td>${esc(a.service) || '-'}</td>
+      <td class="wrap" style="max-width:220px" title="${esc(a.title)}">${titleClip([a.title])}</td>
+      <td class="clip" title="${esc(a.fingerprint || '')}">${esc((a.fingerprint || '').slice(0, 40)) || '-'}</td>
+      <td>${tagsCell(a, false)}</td>
+      <td>${a.status_code || '-'}</td>
+      <td>${a.cdn ? '<span class="tag cdn">CDN</span>' : ''}</td>
+      <td class="muted">${esc(a.source)}</td>
+      <td class="muted">${fmtTime(a.first_seen_at)}</td><td class="muted">${fmtTime(a.last_seen_at)}</td>
+      <td>${a.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
+      <td>${changeTag(a.last_change_type)}</td>
+    </tr>`).join('');
+  }
+  const head = '<tr><th class="col-host">域名/Host</th><th class="col-ip">IP</th><th class="col-port">端口</th><th style="width:6%">服务</th><th style="width:11%">标题</th><th style="width:9%">指纹</th><th style="width:8%">标签/备注</th><th style="width:4%">状态码</th><th style="width:4%">CDN</th><th style="width:7%">来源</th><th class="col-time">首次发现</th><th class="col-time">最后在线</th><th style="width:4%">状态</th><th style="width:4%">变动</th></tr>';
+  app.innerHTML = `
+  <div class="toolbar"><a class="btn small" href="#/projects">← 返回</a><h2 style="margin:0">${esc(p.name)}</h2>
+    ${statusTag(p.status)}<span class="muted mono">${esc(p.targets_raw)}</span><span class="muted">${assets.total} 条${agg ? ` / 聚合 ${items.length} 行` : ''}</span>
+    <span style="flex:1"></span>
+    <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter')reloadDetail('${id}')">
+    <select id="rootSel" onchange="reloadDetail('${id}')"><option value="">全部目标</option>
+      ${roots.map((r) => `<option ${r === root ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select>
+    <select id="tagSel" onchange="filterByTag('${id}')"><option value="">全部标签</option>
+      ${allTags.map((t) => `<option value="${esc(t)}" ${t === detail.tag ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+    <button class="btn small" onclick="reloadDetail('${id}')">搜索</button>
+    <button class="btn small" onclick="toggleAssetView('${id}')">${agg ? '切到明细' : '切到域名聚合'}</button>
+    <button class="btn small" onclick="toggleRemoved('${id}')">${detail.showRemoved ? '隐藏已下线' : '显示已下线'}</button>
+    <button class="btn small primary" onclick="triggerScan('${id}')">重新扫描</button>
+    <button class="btn small" onclick="showImportForm('${id}')">批量导入</button>
+    <button class="btn small" onclick="exportProject('${id}','')">导出明细</button>
+    <button class="btn small" onclick="exportProject('${id}','domains')">导出仅域名</button></div>
+  ${progressHTML}
+  <div class="panel" style="padding:0"><table>
+    ${head}
+    ${rows || '<tr><td colspan="14" class="empty">暂无资产，先执行一次扫描</td></tr>'}
+  </table></div>
+  <div class="panel"><h3>扫描记录</h3>
+    ${runs.length ? `<table><tr><th>#</th><th>状态</th><th>开始</th><th>结束</th><th>进度</th><th>总数</th><th>新增</th><th>移除</th><th>变更</th><th>信息</th></tr>
+    ${runs.map((r) => `<tr><td>${r.id}</td><td><span class="tag ${r.status === 'done' ? 'idle' : r.status}">${r.status}</span></td>
+      <td class="muted">${fmtTime(r.started_at)}</td><td class="muted">${fmtTime(r.finished_at)}</td>
+      <td>${r.status === 'running' ? (r.progress || 0) + '% ' + esc(r.stage || '') : '-'}</td>
+      <td>${r.total}</td><td style="color:var(--green)">${r.added}</td><td style="color:var(--red)">${r.removed}</td>
+      <td style="color:var(--yellow)">${r.changed}</td><td class="wrap">${esc(r.message)}</td></tr>`).join('')}</table>`
+      : '<div class="empty">尚无扫描记录</div>'}
+  </div>
+  <div id="modal"></div>`;
+}
+/* hostLink 域名单元格：名称可点击（弹窗查看该域名全部明细与变动历史），
+   有 scheme 时附「↗」站点直达链接；截断时的完整名称由 td 的 title 悬停显示。 */
+function hostLink(a) {
+  const name = a.host || a.ip || '-';
+  const key = a.host || a.ip || '';
+  const site = a.scheme && a.host
+    ? ` <a class="link" title="打开站点" href="${a.scheme}://${esc(a.host)}${a.port ? ':' + a.port : ''}" target="_blank">↗</a>`
+    : '';
+  return `<a class="link" title="点击查看 ${esc(name)} 的全部明细" onclick="showHostDetail('${esc(detail.id)}','${esc(key)}')">${esc(name)}</a>${site}`;
+}
+
+function reloadDetail(id) {
+  const q = $('#q') ? $('#q').value.trim() : '';
+  const root = $('#rootSel') ? $('#rootSel').value : '';
+  renderDetail(id, q, root).catch((e) => toast(e.message, true));
+}
+
+function toggleRemoved(id) {
+  detail.showRemoved = !detail.showRemoved;
+  reloadDetail(id);
+}
+
+function toggleAssetView(id) {
+  detail.view = detail.view === 'agg' ? 'flat' : 'agg';
+  reloadDetail(id);
+}
+
+/* filterByTag 标签筛选：detail.tag 切换后重载列表。 */
+function filterByTag(id) {
+  detail.tag = $('#tagSel') ? $('#tagSel').value : '';
+  reloadDetail(id);
+}
+
+/* showTagEdit 标签/备注编辑弹窗：PUT /api/projects/{pid}/assets/{aid} 保存。 */
+function showTagEdit(aid, tags, note) {
+  $('#modal').innerHTML = `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:480px">
+      <h3>标签 / 备注</h3>
+      <form onsubmit="return saveTagEdit(event,${aid})">
+        <div class="field"><label>标签（逗号分隔，如 内网,重点,已审核）</label>
+          <input name="tags" value="${esc(tags)}" placeholder="留空清除全部标签"></div>
+        <div class="field"><label>备注</label>
+          <textarea name="note" rows="4" placeholder="人工备注（扫描不会覆盖）">${esc(note)}</textarea></div>
+        <div class="muted" style="font-size:12px">标签与备注为人工维护字段，重新扫描不会覆盖。</div>
+        <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="submit" class="btn primary" id="tag-submit">保存</button></div>
+      </form>
+    </div>
+  </div>`;
+  window._tagEditPid = detail.id;
+}
+
+/* saveTagEdit 提交标签/备注更新并原地刷新列表。 */
+async function saveTagEdit(ev, aid) {
+  ev.preventDefault();
+  const f = ev.target;
+  const btn = $('#tag-submit');
+  if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+  try {
+    await api(`/api/projects/${window._tagEditPid}/assets/${aid}`, {
+      method: 'PUT',
+      body: JSON.stringify({ tags: f.tags.value.trim(), note: f.note.value.trim() }),
+    });
+    toast('已保存');
+    closeModal();
+    reloadDetail(window._tagEditPid);
+  } catch (e) {
+    toast(e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+  }
+  return false;
+}
+/* ---------- 域名详情弹窗 ---------- */
+
+/* showHostDetail 拉取单个域名（或纯 IP）的全部明细与变动历史并弹窗展示。 */
+async function showHostDetail(pid, host) {
+  try {
+    const d = await api(`/api/projects/${pid}/assets/host/${encodeURIComponent(host)}`);
+    $('#modal').innerHTML = renderHostDetail(host, d);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function detailKV(label, val) {
+  return `<div class="kv"><span>${label}</span><span>${val}</span></div>`;
+}
+
+/* renderHostDetail 域名详情弹窗：基本信息汇总 + 服务端点明细表 + 变动历史表。 */
+function renderHostDetail(host, d) {
+  const rows = d.assets || [];
+  const evs = d.events || [];
+  const p = d.project || {};
+  const uniq = (f) => [...new Set(rows.map(f).filter((v) => v !== '' && v !== 0 && v != null))];
+  const ips = uniq((x) => x.ip).sort();
+  const ports = uniq((x) => x.port).sort((x, y) => x - y);
+  const svcs = uniq((x) => x.service);
+  const titles = uniq((x) => x.title);
+  const servers = uniq((x) => x.server);
+  const fps = uniq((x) => x.fingerprint);
+  const tags = [...new Set(rows.flatMap((x) => (x.tags || '').split(',')).map((s) => s.trim()).filter(Boolean))];
+  const notes = uniq((x) => x.note);
+  const leaks = [...new Set(rows.flatMap((x) => (x.leaks || '').split(',')).map((s) => s.trim()).filter(Boolean))];
+  const alive = rows.some((x) => !x.removed_at);
+  const removedN = rows.filter((x) => x.removed_at).length;
+  const cdn = rows.some((x) => x.cdn);
+  const firstSeen = rows.map((x) => x.first_seen_at || '').filter(Boolean).sort()[0] || '';
+  const lastSeen = rows.map((x) => x.last_seen_at || '').filter(Boolean).sort().pop() || '';
+  const ep = (x) => (x.scheme ? `${x.scheme}://${esc(x.host)}:${x.port}` : x.port ? `${esc(x.host || x.ip)}:${x.port}` : esc(x.host || x.ip));
+  const siteLinks = rows.filter((x) => x.scheme && x.host && x.port > 0)
+    .map((x) => `<a class="link" target="_blank" href="${x.scheme}://${esc(x.host)}:${x.port}">${ep(x)}</a>`).join('<br>') || '-';
+  const epRows = rows.map((x) => `<tr>
+    <td class="mono" title="${ep(x)}">${ep(x)}</td>
+    <td class="mono">${esc(x.ip) || '-'}</td>
+    <td>${esc(x.service) || '-'}</td>
+    <td class="wrap" title="${esc(x.title || '')}">${esc(x.title || '-')}</td>
+    <td>${x.status_code || '-'}</td>
+    <td class="muted">${esc(x.source) || '-'}</td>
+    <td class="muted">${fmtTime(x.last_seen_at)}</td>
+    <td>${x.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
+  </tr>`).join('');
+  const evLabel = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线', sensitive: '敏感信息' };
+  const evRows = evs.map((e) => `<tr>
+    <td class="muted">${fmtTimeSec(e.created_at)}</td>
+    <td>${evLabel[e.type] ? `<span class="tag ${esc(e.type)}">${evLabel[e.type]}</span>` : esc(e.type)}</td>
+    <td class="mono">${esc(e.ip) || '-'}</td>
+    <td>${e.port || '-'}</td>
+    <td class="wrap" title="${esc(e.detail || '')}">${esc(e.detail || '-')}</td>
+  </tr>`).join('');
+  return `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:880px">
+      <h3>域名详情 - ${esc(host)}</h3>
+      <div class="muted" style="margin-bottom:10px">项目：${esc(p.name || '')} · ${rows.length} 条记录${removedN ? `（${removedN} 条已下线）` : ''}</div>
+      <div class="kv-grid">
+        ${detailKV('当前状态', alive ? '<span class="tag idle">在线</span>' : '<span class="tag removed">已下线</span>')}
+        ${detailKV('CDN/负载均衡', cdn ? '<span class="tag cdn">是</span>' : '<span class="muted">否</span>')}
+        ${detailKV(`IP（${ips.length}）`, ips.map((v) => esc(v)).join('<br>') || '-')}
+        ${detailKV('端口', ports.join(', ') || '-')}
+        ${detailKV('服务', svcs.map(esc).join(', ') || '-')}
+        ${detailKV('访问入口', siteLinks)}
+        ${detailKV('标题', titles.map(esc).join('<br>') || '-')}
+        ${detailKV('Server', servers.map(esc).join('<br>') || '-')}
+        ${detailKV('指纹', fps.map(esc).join('<br>') || '-')}
+        ${detailKV('标签', tags.map((t) => `<span class="tag cdn">${esc(t)}</span>`).join(' ') || '-')}
+        ${detailKV('备注', notes.map(esc).join('<br>') || '-')}
+        ${detailKV('敏感信息', leaks.map(esc).join('<br>') || '-')}
+        ${detailKV('首次发现', fmtTime(firstSeen))}
+        ${detailKV('最后在线', fmtTime(lastSeen))}
+      </div>
+      <h3 style="font-size:14px;margin:0 0 8px">服务端点明细</h3>
+      <table><tr><th>端点</th><th>IP</th><th>服务</th><th>标题</th><th style="width:6%">状态码</th><th style="width:8%">来源</th><th style="width:11%">最后在线</th><th style="width:6%">状态</th></tr>
+      ${epRows || '<tr><td colspan="8" class="empty">无记录</td></tr>'}</table>
+      <h3 style="font-size:14px;margin:16px 0 8px">变动历史（${evs.length} 条）</h3>
+      <table><tr><th class="col-time">时间</th><th class="col-type">类型</th><th class="col-ip">IP</th><th class="col-port">端口</th><th>详情</th></tr>
+      ${evRows || '<tr><td colspan="5" class="empty">暂无变动记录</td></tr>'}</table>
+      <div class="actions"><button class="btn" onclick="closeModal()">关闭</button></div>
+    </div>
+  </div>`;
+}
+
+/* 初始渲染由 app.js 在 DOMContentLoaded 后统一执行（此处不再顶层调用 render()，
+   避免 detail.js 先于 diff.js 执行时进入 #/diff 路由引发跨文件初始化顺序问题）。 */

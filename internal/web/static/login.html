@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录 - zichan 资产收集与监控</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="login-wrap">
+  <div class="login-box">
+    <div class="login-title">🛰️ zichan</div>
+    <div class="login-sub">资产收集与变动监控</div>
+    <form onsubmit="return doLogin(event)">
+      <div class="field">
+        <label>用户名</label>
+        <input name="username" value="zichan" readonly>
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input type="password" name="password" autofocus autocomplete="current-password">
+      </div>
+      <button class="btn primary" style="width:100%;padding:9px" type="submit">登 录</button>
+      <div id="msg" class="login-msg"></div>
+    </form>
+    <div class="login-tip">首次启动的随机密码打印在程序控制台；忘记密码可删除数据库 settings 表 auth_pass 键后重启重新生成。</div>
+  </div>
+</div>
+<script>
+async function doLogin(ev) {
+  ev.preventDefault();
+  const f = ev.target, msg = document.querySelector('#msg');
+  const btn = f.querySelector('button[type=submit]');
+  msg.textContent = '';
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: f.password.value })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      msg.textContent = (data && data.error) || ('登录失败 (' + res.status + ')');
+      return false;
+    }
+    location.href = '/';
+  } catch (e) {
+    msg.textContent = '网络错误: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+  return false;
+}
+</script>
+</body>
+</html>
