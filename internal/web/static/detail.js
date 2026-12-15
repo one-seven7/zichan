@@ -52,7 +52,7 @@ function changeTag(t) {
 /* screenshotCell 截图查看单元格：有截图时渲染 📷 链接（新窗口查看，登录门禁内静态服务）。 */
 function screenshotCell(a) {
   if (!a.screenshot) return '';
-  return `<a class="link" title="查看截图" target="_blank" href="/screenshots/${esc(a.screenshot)}">📷</a>`;
+  return `<a class="link host-act" title="查看截图" target="_blank" href="/screenshots/${esc(a.screenshot)}">📷</a>`;
 }
 
 /* tagsCell 标签单元格：标签串渲染 + 编辑按钮。aid 取聚合主记录或明细行 ID。 */
@@ -110,7 +110,7 @@ async function renderDetail(id, q, root) {
   let rows;
   if (agg) {
     rows = items.map((a) => `<tr class="${changeRowClass(a.last_change_type)}">
-      <td class="mono" title="${esc(a.host || a.ip || '')}">${hostLink(a)} ${screenshotCell(a)}</td>
+      <td class="mono" title="${esc(a.host || a.ip || '')}"><span class="host-line">${hostLink(a)} ${screenshotCell(a)}</span></td>
       <td class="mono">${joinSlice(a.ips, 3)}</td>
       <td>${joinSlice(a.ports, 6, ',')}</td>
       <td>${joinSlice(a.services, 3)}</td>
@@ -127,7 +127,7 @@ async function renderDetail(id, q, root) {
     </tr>`).join('');
   } else {
     rows = items.map((a) => `<tr class="${changeRowClass(a.last_change_type)}">
-      <td class="mono" title="${esc(a.host || a.ip || '')}">${hostLink(a)} ${screenshotCell(a)}</td>
+      <td class="mono" title="${esc(a.host || a.ip || '')}"><span class="host-line">${hostLink(a)} ${screenshotCell(a)}</span></td>
       <td class="mono">${esc(a.ip) || '-'}</td>
       <td>${a.port || '-'}</td>
       <td>${esc(a.service) || '-'}</td>
@@ -176,14 +176,15 @@ async function renderDetail(id, q, root) {
   <div id="modal"></div>`;
 }
 /* hostLink 域名单元格：名称可点击（弹窗查看该域名全部明细与变动历史），
-   有 scheme 时附「↗」站点直达链接；截断时的完整名称由 td 的 title 悬停显示。 */
+   有 scheme 时附「↗」站点直达链接；截断时的完整名称由 td 的 title 悬停显示。
+   名称带 host-name 类（外层 .host-line flex 中自行收缩截断），↗ 带 host-act 类（固定不被截断）。 */
 function hostLink(a) {
   const name = a.host || a.ip || '-';
   const key = a.host || a.ip || '';
   const site = a.scheme && a.host
-    ? ` <a class="link" title="打开站点" href="${a.scheme}://${esc(a.host)}${a.port ? ':' + a.port : ''}" target="_blank">↗</a>`
+    ? ` <a class="link host-act" title="打开站点" href="${a.scheme}://${esc(a.host)}${a.port ? ':' + a.port : ''}" target="_blank">↗</a>`
     : '';
-  return `<a class="link" title="点击查看 ${esc(name)} 的全部明细" onclick="showHostDetail('${esc(detail.id)}','${esc(key)}')">${esc(name)}</a>${site}`;
+  return `<a class="link host-name" title="点击查看 ${esc(name)} 的全部明细" onclick="showHostDetail('${esc(detail.id)}','${esc(key)}')">${esc(name)}</a>${site}`;
 }
 
 function reloadDetail(id) {

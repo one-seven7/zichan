@@ -41,7 +41,7 @@ func main() {
 		fmt.Printf("检测到 %d 个项目处于异常中断的扫描状态，已复位为待扫描\n", n)
 	}
 
-	pipe := &engine.Pipeline{Store: st, DBPath: cfg.Database.Path, Cfg: &engine.EngineConfig{
+	pipe := &engine.Pipeline{Store: st, DBPath: cfg.Database.Path, DataDir: cfg.Database.Dir(), Cfg: &engine.EngineConfig{
 		HTTPTimeout:     time.Duration(cfg.Scan.HTTPTimeoutSec) * time.Second,
 		HTTPConcurrency: cfg.Scan.HTTPConcurrency,
 		PortTimeout:     time.Duration(cfg.Scan.PortTimeoutMs) * time.Millisecond,

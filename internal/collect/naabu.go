@@ -112,9 +112,11 @@ func (n *NaabuCollector) scanOne(ctx context.Context, path, ip string, opt Optio
 }
 
 // portListArg 把端口列表转为 naabu -p 参数。
+// 列表为空时回退内置默认端口表（原先回退 "top-100"，与内置扫描口径不一致、
+// 会导致装了 naabu 反而比内置扫得少；设置页自定义端口范围时列表已展开传入）。
 func portListArg(ports []int) string {
 	if len(ports) == 0 {
-		return "top-100"
+		ports = TopPorts
 	}
 	parts := make([]string, 0, len(ports))
 	for _, p := range ports {

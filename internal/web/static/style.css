@@ -61,6 +61,14 @@ td .clip {
   display: inline-block; max-width: 100%; vertical-align: bottom;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 域名单元格 flex 行：域名过长时自身省略号收缩，「↗ 打开站点 / 📷 截图」等动作链接
+   固定占位不被裁掉（此前 nowrap+ellipsis 整格截断，长域名正好把行内箭头挤出格）。 */
+td .host-line { display: flex; align-items: baseline; min-width: 0; }
+td .host-line .host-name {
+  flex: 0 1 auto; min-width: 0; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+td .host-line .host-act { flex: none; }
 .btn {
   display: inline-block; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border);
   background: var(--bg3); color: var(--text); cursor: pointer; font-size: 13px; text-decoration: none;
@@ -148,6 +156,22 @@ form textarea { min-height: 80px; resize: vertical; }
 }
 .live-body { height: 180px; overflow-y: auto; padding: 8px 12px; font-size: 12px; font-family: Consolas, monospace; }
 .live-line { padding: 2px 0; line-height: 1.5; word-break: break-all; }
+.live-x { color: var(--muted); cursor: pointer; padding-left: 10px; font-weight: 400; }
+.live-x:hover { color: var(--red); }
+/* 浮窗完全隐藏态的右缘唤回小标签：贴边仅 ~28px 宽，不挡表格内容 */
+.live-tab {
+  position: fixed; right: 0; bottom: 90px; z-index: 90; display: none;
+  flex-direction: column; align-items: center; gap: 4px;
+  padding: 10px 5px; font-size: 13px;
+  background: var(--bg2); border: 1px solid var(--border); border-right: none;
+  border-radius: 8px 0 0 8px; box-shadow: -2px 2px 10px rgba(0,0,0,.35);
+  cursor: pointer; user-select: none;
+}
+.live-tab-badge {
+  display: none; min-width: 16px; height: 16px; padding: 0 3px;
+  border-radius: 8px; background: var(--red); color: #fff;
+  font-size: 10px; line-height: 16px; text-align: center;
+}
 
 /* ---------- 登录页 ---------- */
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }

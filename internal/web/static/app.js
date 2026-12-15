@@ -6,7 +6,7 @@ const SOURCES = [
   { id: 'chinaz', label: '站长之家子域' },
   { id: 'intelx', label: 'IntelX 情报' },
   { id: 'urlscan', label: 'urlscan.io' },
-  { id: 'dnsbrute', label: 'DNS 暴力枚举' },
+  { id: 'dnsbrute', label: 'DNS 暴力枚举（1500+ 字典）' },
   { id: 'resolve', label: 'DNS 解析' },
   { id: 'portscan', label: '端口扫描' },
   { id: 'naabu', label: 'naabu 端口' },
@@ -228,6 +228,7 @@ const SETTING_FIELDS = [
   { name: 'screenshot_enabled', label: '启用资产截图（需外部 httpx）', section: '系统功能', type: 'checkbox' },
   { name: 'sensitive_enabled', label: '启用敏感信息检测', section: '系统功能', type: 'checkbox' },
   { name: 'event_retention_days', label: '事件保留天数（空 = 永久保留）', section: '系统功能', type: 'text' },
+  { name: 'port_range', label: '端口扫描范围（空 = 内置默认端口表，约 160 端口）', section: '系统功能', type: 'text', ph: '例：80,443,1000-2000；全端口填 1-65535（更全面但耗时成倍增加）' },
 ];
 
 /* 设置页分类标签：只控制可见性。注意所有字段仍在同一个 form 中——
@@ -285,7 +286,7 @@ async function viewSettings() {
         </div>
       </div>
       <div class="spane" data-pane="sys" hidden>
-        ${hint('截图依赖外部 httpx（无头浏览器渲染，默认关闭）；敏感信息检测扫描 HTTP 响应体中的密钥/手机号/身份证等（默认关闭）；事件保留天数留空或 0 表示永久保留。')}
+        ${hint('截图依赖外部 httpx（无头浏览器渲染，默认关闭）；敏感信息检测扫描 HTTP 响应体中的密钥/手机号/身份证等（默认关闭）；事件保留天数留空或 0 表示永久保留；端口扫描范围支持 "单端口,起-止" 混合写法（如 80,443,8000-8100），填 1-65535 全端口扫描最全面但耗时成倍增加，留空用内置约 160 个常用端口；DNS 字典可在数据目录放 dict_subdomains_custom.txt 追加自定义词条（每行一个，支持 # 注释）。')}
         ${renderFields('系统功能')}
         ${saveBar}
       </div>
@@ -565,6 +566,8 @@ let liveWS = null;
 let liveMsgs = [];
 const LIVE_MAX = 200;
 let liveCollapsed = false;
+let liveHidden = false;   // 完全隐藏：浮窗不占位，仅屏幕右缘小标签可唤回
+let liveHiddenMark = 0;   // 隐藏时刻的消息基数（用于右缘标签未读计数）
 
 function liveBadge(k) {
   const map = { log: '💬', event: '⚡', scan: '🚀' };
@@ -574,6 +577,16 @@ function liveBadge(k) {
 function renderLive() {
   const box = $('#liveBody');
   if (!box) return;
+  if (liveHidden) {
+    // 完全隐藏态：不渲染浮窗内容，仅更新右缘小标签上的未读计数
+    const b = $('#liveTabBadge');
+    if (b) {
+      const n = liveMsgs.length - liveHiddenMark;
+      b.style.display = n > 0 ? 'inline-block' : 'none';
+      b.textContent = n > 99 ? '99+' : String(n);
+    }
+    return;
+  }
   const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
   if (liveCollapsed) {
     box.innerHTML = `<div class="muted" style="text-align:center;padding:8px">实时进度已暂停显示（${liveMsgs.length} 条缓存）</div>`;
@@ -612,12 +625,29 @@ function liveConnect() {
   liveWS.onerror = () => { try { liveWS.close(); } catch {} };
 }
 
-function toggleLive() {
-  liveCollapsed = !liveCollapsed;
-  renderLive();
+/* setLiveMode 切换浮窗显示模式：open 展开 / collapsed 收起成条 / hidden 完全隐藏。
+   隐藏态页面零遮挡，仅右缘 📡 小标签可唤回（带未读计数）；状态持久化 localStorage，
+   刷新/切页保持用户习惯；隐藏期间 WS 照常收消息入缓存，不丢进度。 */
+function setLiveMode(mode) {
+  liveCollapsed = mode === 'collapsed';
+  liveHidden = mode === 'hidden';
+  if (liveHidden) liveHiddenMark = liveMsgs.length;
+  const panel = $('#livePanel'), tab = $('#liveTab');
+  if (panel) panel.style.display = liveHidden ? 'none' : '';
+  if (tab) tab.style.display = liveHidden ? 'flex' : 'none';
+  if (!liveHidden) {
+    const b = $('#liveTabBadge');
+    if (b) b.style.display = 'none';
+  }
+  try { localStorage.setItem('live_mode', mode); } catch {}
   const box = $('#liveBody');
-  if (box) box.style.height = liveCollapsed ? '34px' : '180px';
+  if (box && !liveHidden) box.style.height = liveCollapsed ? '34px' : '180px';
+  renderLive();
 }
+
+function toggleLive() { setLiveMode(liveCollapsed ? 'open' : 'collapsed'); }
+function hideLive(ev) { if (ev) ev.stopPropagation(); setLiveMode('hidden'); }
+function showLive() { setLiveMode('open'); }
 
 (function initLive() {
   const panel = document.createElement('div');
@@ -627,9 +657,21 @@ function toggleLive() {
   <div class="live-head" onclick="toggleLive()">
     <span>📡 实时进度</span>
     <span class="muted" id="liveState">连接中…</span>
+    <a class="live-x" title="完全隐藏浮窗（屏幕右缘 📡 小标签可唤回）" onclick="hideLive(event)">✕</a>
   </div>
   <div id="liveBody" class="live-body"></div>`;
   document.body.appendChild(panel);
+  // 右缘唤回小标签（隐藏态才显示）：贴边 ~28px，不挡表格内容
+  const tab = document.createElement('div');
+  tab.id = 'liveTab';
+  tab.className = 'live-tab';
+  tab.title = '展开实时进度浮窗';
+  tab.onclick = showLive;
+  tab.innerHTML = `<span>📡</span><span class="live-tab-badge" id="liveTabBadge"></span>`;
+  document.body.appendChild(tab);
+  let saved = 'open';
+  try { saved = localStorage.getItem('live_mode') || 'open'; } catch {}
+  setLiveMode(saved);
   liveConnect();
 })();
 
