@@ -8,6 +8,7 @@ package web
 import (
 	"encoding/json"
 	"net/http"
+	"runtime"
 	"strings"
 
 	"zichan/internal/tools"
@@ -37,16 +38,19 @@ var verifyCredKeys = map[string][]string{
 
 // toolStatusItem 单个工具的前端展示状态。
 type toolStatusItem struct {
-	Name      string          `json:"name"`
-	Label     string          `json:"label"`
-	Kind      string          `json:"kind"`
-	Note      string          `json:"note,omitempty"`
-	Setting   string          `json:"setting"`            // settings 键
-	Value     string          `json:"value"`              // 当前配置值（路径/命令）
-	Installed bool            `json:"installed"`          // 已下载安装
-	InstPath  string          `json:"inst_path,omitempty"` // 安装产物路径
-	Enabled   bool            `json:"enabled"`            // 已启用（settings 指向安装产物）
-	Job       *tools.Job      `json:"job,omitempty"`      // 下载任务状态
+	Name       string     `json:"name"`
+	Label      string     `json:"label"`
+	Kind       string     `json:"kind"`
+	Note       string     `json:"note,omitempty"`
+	Setting    string     `json:"setting"`               // settings 键
+	Value      string     `json:"value"`                 // 当前配置值（路径/命令）
+	Installed  bool       `json:"installed"`             // 已下载安装（本程序目录）
+	InPath     bool       `json:"in_path,omitempty"`     // 真实检测：PATH 命中且身份校验通过（扫描链路可直接使用）
+	DetectPath string     `json:"detect_path,omitempty"` // 检测命中的可执行文件路径
+	DetectVer  string     `json:"detect_ver,omitempty"`  // 检测到的版本
+	InstPath   string     `json:"inst_path,omitempty"`   // 安装产物路径
+	Enabled    bool       `json:"enabled"`               // 已启用（settings 指向安装产物）
+	Job        *tools.Job `json:"job,omitempty"`         // 下载任务状态
 }
 
 // handleToolList GET /api/tools —— 工具目录 + 安装/启用状态 + 下载任务。
@@ -62,6 +66,13 @@ func (s *Server) handleToolList(w http.ResponseWriter, r *http.Request) {
 			Setting: toolSettingsKeys[spec.Name],
 			Value:   s.settingValue(toolSettingsKeys[spec.Name]),
 		}
+		// 真实可用性检测（P43）：此前 in_path 是按 GOOS 硬编码的「镜像应预装」标记，
+		// 工具实际缺失/不可执行时页面仍显示已安装，误导用户。改为 tools.DetectTool
+		// 的 PATH 探测 + 身份校验，如实反映容器/宿主的当前状态（带进程级缓存）。
+		d := tools.DetectTool(spec.Name)
+		it.InPath = d.Found
+		it.DetectPath = d.Path
+		it.DetectVer = d.Version
 		if p := s.Tools.InstalledPath(spec); p != "" {
 			it.Installed = true
 			it.InstPath = p
@@ -104,8 +115,8 @@ func (s *Server) handleToolStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleToolEnable POST /api/tools/{name}/enable —— 把安装产物写入 settings 完成启用。
-// OneForAll 写入 "python <oneforall.py>" 命令形态；其余写入 exe 绝对路径。
-// 请求体可带 {"python":"py"} 指定 Python 启动器（默认 python）。
+// OneForAll 写入 "<python3> <oneforall.py>" 命令形态（Linux 优先 python3，Windows 优先 python）；
+// 其余写入可执行文件绝对路径。请求体可带 {"python":"py"} 指定 Python 启动器。
 func (s *Server) handleToolEnable(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	spec, ok := tools.GetSpec(name)
@@ -137,7 +148,7 @@ func (s *Server) handleToolEnable(w http.ResponseWriter, r *http.Request) {
 	if spec.Kind == tools.KindPython {
 		py := strings.TrimSpace(body.Python)
 		if py == "" {
-			py = "python"
+			py = defaultPythonLauncher() // 容器/Linux 为 python3，Windows 为 python
 		}
 		value = py + " " + path
 	}
@@ -146,6 +157,14 @@ func (s *Server) handleToolEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "key": key, "value": value})
+}
+
+// handleToolDetect POST /api/tools/detect/{name} —— 立即重新检测单个工具的
+// 真实可用性（PATH 探测 + 身份校验），返回 DetectResult 供前端 toast 展示。
+// 设置页「检测」按钮用；列表页的 in_path 来自同口径的缓存探测。
+func (s *Server) handleToolDetect(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	writeJSON(w, 200, tools.DetectTool(name))
 }
 
 // handleVerifyKey POST /api/settings/verify —— 在线验证平台 key。
@@ -181,4 +200,13 @@ func (s *Server) handleVerifyKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) settingValue(key string) string {
 	v, _ := s.Store.GetSetting(key)
 	return v
+}
+
+// defaultPythonLauncher 按平台返回默认 Python 启动器：
+// Windows 惯例为 python；Linux/容器镜像内置的是 python3（无 python 别名）。
+func defaultPythonLauncher() string {
+	if runtime.GOOS == "windows" {
+		return "python"
+	}
+	return "python3"
 }

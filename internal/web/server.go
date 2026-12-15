@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"zichan/internal/config"
 	"zichan/internal/engine"
@@ -32,6 +33,8 @@ type Server struct {
 	Tools    *tools.Manager // 外部工具下载管理（设置页）
 	Auth     *authManager   // 单账户登录认证（nil = 认证不可用，直接放行）
 	Updater  *update.Manager
+
+	cancels sync.Map // 项目 ID -> context.CancelFunc（进行中扫描的取消句柄）
 }
 
 // NewServer 构造 HTTP 服务。
@@ -54,7 +57,7 @@ func NewServer(st *store.Store, cfg *config.Config, pipe *engine.Pipeline) *Serv
 		fmt.Printf("更新模块初始化失败（在线更新不可用）: %v\n", err)
 		up = nil
 	}
-	return &Server{Store: st, Cfg: cfg, Pipeline: pipe, Tools: dl, Auth: auth, Updater: up}
+	return &Server{Store: st, Cfg: cfg, Pipeline: pipe, Tools: dl, Auth: auth, Updater: up, cancels: sync.Map{}}
 }
 
 // Handler 返回根路由。
@@ -68,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/projects/{id}", s.handleDeleteProject)
 	mux.HandleFunc("POST /api/projects/{id}/scan", s.handleTriggerScan)
+	mux.HandleFunc("POST /api/projects/{id}/scan/stop", s.handleStopScan)
 	mux.HandleFunc("GET /api/projects/{id}/runs", s.handleListRuns)
 	mux.HandleFunc("GET /api/projects/{id}/assets", s.handleListAssets)
 	mux.HandleFunc("POST /api/projects/{id}/assets/import", s.handleImportAssets)
@@ -86,12 +90,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tools/download/{name}", s.handleToolDownload)
 	mux.HandleFunc("GET /api/tools/status", s.handleToolStatus)
 	mux.HandleFunc("POST /api/tools/enable/{name}", s.handleToolEnable)
+	mux.HandleFunc("POST /api/tools/detect/{name}", s.handleToolDetect)
 	mux.HandleFunc("POST /api/settings/verify", s.handleVerifyKey)
 	// 登录认证（固定单账户 zichan，首次启动生成随机密码打印在控制台）
 	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("POST /api/auth/password", s.handleChangePassword)
+	mux.HandleFunc("GET /api/auth/first-password", s.handleFirstPassword)
 	// 程序在线更新（GitHub Release 检查 + 后台下载热替换）
 	mux.HandleFunc("GET /api/update/check", s.handleUpdateCheck)
 	mux.HandleFunc("POST /api/update/apply", s.handleUpdateApply)

@@ -53,6 +53,27 @@ data/zichan.db   # SQLite 数据库（项目/资产/平台 Key 全部在这里�
 logs/zichan.log  # 运行日志
 ```
 
+### 快速启动（Docker，一条命令起服务）
+
+镜像内置 subfinder / naabu / httpx（Linux 版）与 OneForAll（含 Python3 与全部依赖），开箱即用：
+
+```bash
+docker build -t zichan .
+docker run -d --name zichan -p 9447:9447 -v zichan_data:/app/data zichan
+```
+
+或直接 `docker compose up -d`。构建期间会从 GitHub 下载工具包（直连失败自动切换 gh-proxy.com 镜像），国内网络构建一次约 5–15 分钟，之后有缓存。
+
+- 端口映射：`-p 9447:9447`（宿主机端口:容器端口），容器内默认监听 `0.0.0.0:9447`（非 Windows 环境自动生效，可用 `ZICHAN_HOST/ZICHAN_PORT` 覆盖）
+- 数据持久化：`-v zichan_data:/app/data`（数据库含全部项目/资产/平台 Key，**务必挂卷**）；日志建议同挂 `-v zichan_logs:/app/logs`
+- 管理账户：首次启动自动生成随机密码（用户名固定 `zichan`），**控制台横幅打印一次，且首次打开登录页会直接弹出显示（仅显示一次，登录成功后消失）**，之后持久化在数据卷里、重启容器不再重新生成；没看到/丢了可用 `docker logs zichan | grep "密 码"` 找回；彻底重置：删除数据卷（或进库删 `settings` 表 `auth_pass` 键）后重启容器，会重新生成并打印
+- 端口扫描：naabu 的 SYN 扫描需要原始套接字能力，compose 已加 `cap_add: NET_RAW/NET_ADMIN`；`docker run` 方式请自行加 `--cap-add NET_RAW --cap-add NET_ADMIN`，不加也能跑（自动降级 TCP 连接扫描）
+- Python（OneForAll）：镜像内置 python3 + pip，OneForAll 已预装到 `/opt/OneForAll` 且依赖装好，并暴露 `oneforall` 入口到 PATH，程序自动检测启用；`tool_oneforall` 留空即可，无需再填 python 路径
+- 工具检测：设置页「外部工具管理」按真实 PATH 探测 + 身份校验显示每个工具的实际可用状态（命中路径 / 自报版本），点「检测」可随时重新探测（如刚手动安装了新工具）；扫描链路始终自动检测，不依赖该展示
+- 在线更新（容器）：设置页检查/下载正常，下载的是 `zichan_<版本>_linux_amd64.zip`（程序按自身运行平台选包，不会误装 Windows exe），热替换完成后**重启容器**生效（`docker restart zichan`）
+- 工具在线下载（容器）：设置页「外部工具管理」在容器内下载的是 Linux 版二进制（`*_linux_amd64.zip`），解压后自动补执行位、一键启用即生效
+- 时区：默认 `Asia/Shanghai`（`TZ` 可覆盖）
+
 ### 登录认证（单账户）
 
 首次启动自动生成随机管理账户并**醒目打印在控制台**（明文仅显示这一次），用户名固定为 `zichan`：
@@ -76,7 +97,7 @@ logs/zichan.log  # 运行日志
 
 设置页「版本更新」面板：检查 GitHub 最新 Release → 后台下载更新包（直连失败自动切换镜像源，带停滞看门狗）→ 自动热替换本程序（旧版备份为 `zichan.exe.old`）→ 重启程序生效。
 
-> 发布约定：为仓库打 `vX.Y.Z` tag 并上传 `zichan_<版本>_windows_amd64.zip`（包内含对应 exe）即可被在线更新识别。程序内的源仓库地址在 `internal/update/update.go` 的 `Repo` 常量，上传 GitHub 后需改成真实仓库（owner/repo）。
+> 发布约定：为仓库打 `vX.Y.Z` tag 并按平台上传更新包——Windows `zichan_<版本>_windows_amd64.zip`、Linux/容器 `zichan_<版本>_linux_amd64.zip`（包内含对应平台的二进制）。程序按自身运行平台（GOOS/GOARCH）选择匹配的更新包，不会跨平台误换二进制。程序内的源仓库地址在 `internal/update/update.go` 的 `Repo` 常量，上传 GitHub 后需改成真实仓库（owner/repo）。
 
 ### 配置说明（config.yaml）
 
@@ -99,7 +120,7 @@ log:
   filename: zichan.log
 ```
 
-环境变量覆盖（便于容器化部署）：`ZICHAN_HOST`、`ZICHAN_PORT`。
+环境变量覆盖（便于容器化部署）：`ZICHAN_HOST`、`ZICHAN_PORT`。容器（非 Windows）环境下监听地址默认自动改为 `0.0.0.0`（端口映射可达），显式配置或环境变量仍优先生效。
 
 ### 平台凭据配置
 
@@ -114,13 +135,13 @@ log:
 | `certspotter_token` / `chinaz_key` / `intelx_key` / `urlscan_key` | 各子域情报源凭据（certspotter / urlscan 匿名即可用，配 key 提升配额） |
 | `tool_subfinder` / `tool_naabu` / `tool_httpx` / `tool_oneforall` | 外部工具路径或完整命令，留空自动从 PATH 检测；支持 `python D:\tools\x.py {{target}}` 形式（Python 工具，`{{target}}` 为目标占位符），路径可指定目录位置 |
 
-除手动填写路径外，设置页「外部工具管理」支持在线下载：subfinder / naabu / httpx 从 GitHub Release 下载 Windows 版并解压安装到 `data/tools/`（直连失败自动切换镜像源），OneForAll 下载源码包；点「启用」即把安装路径写入上述配置项，扫描时立即生效。
+除手动填写路径外，设置页「外部工具管理」支持在线下载：subfinder / naabu / httpx 从 GitHub Release 下载**当前平台**的包（Windows 为 `*_windows_amd64.zip` + exe，Linux/容器为 `*_linux_amd64.zip` + 无扩展名二进制，自动补执行位）并解压安装到 `data/tools/`（直连失败自动切换镜像源），OneForAll 下载源码包；点「启用」即把安装路径写入上述配置项，扫描时立即生效。
 
 未配置的平台在扫描时自动跳过并在日志中提示，不影响其他源。各平台 Key 填写后可点输入框旁的「✅ 验证此 Key」在线验证（设置页会先自动保存再验证）：验证通过显示配额/套餐信息；Key 无效显示平台拒绝原因。OneForAll 无需配置，可在设置页指定路径/命令或在线下载后一键启用，也可把 `oneforall` 可执行文件（或 `oneforall.py`）放入 PATH 自动启用。
 
 ## 使用流程
 
-1. **创建项目**：填写项目名、备注、目标（主域名 / IP，逗号或换行分隔）、勾选采集源、设置定时重扫间隔（分钟，0 为手动）
+1. **创建项目**：填写项目名、备注、目标（主域名 / IP，逗号或换行分隔）、勾选采集源、设置定时重扫间隔（分钟，0 为手动）。⚠️ 勾选子域名发现源（subfinder / crtsh / dnsbrute 等）时请同时勾选 `resolve`——发现源只产出候选域名，须经 DNS 解析才能形成资产（遗漏时引擎会自动补跑解析并在日志提示）
 2. **触发扫描**：项目卡片或详情页点击「立即扫描」；同一项目同时只允许一个扫描在跑
 3. **观察实时进度**：页面右下角「📡 实时进度」浮窗逐条展示扫描日志与变动事件
 4. **查看资产与事件**：资产列表默认按域名聚合（多 IP / 多端口合并，悬停查看全部），可切换明细视图；事件流同样默认按域名聚合（一行一个域名、多 IP / 多端口合并），支持按项目与类型双重过滤，可切回逐条明细
@@ -134,6 +155,7 @@ log:
 | GET / POST | `/api/projects` | 项目列表 / 创建 |
 | GET / PUT / DELETE | `/api/projects/{id}` | 项目详情 / 更新 / 删除 |
 | POST | `/api/projects/{id}/scan` | 触发扫描 |
+| POST | `/api/projects/{id}/scan/stop` | 取消进行中的扫描 |
 | GET | `/api/projects/{id}/runs` | 扫描历史 |
 | GET | `/api/projects/{id}/assets` | 资产列表（`?agg=1` 按域名聚合） |
 | POST | `/api/projects/{id}/assets/import` | 批量导入手工资产（body `{"raw":"域名/IP/URL 混排文本"}`） |
@@ -142,13 +164,15 @@ log:
 | GET | `/api/events` | 全局事件流，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
 | GET | `/api/ws` | WebSocket 实时进度推送 |
 | GET / PUT | `/api/settings` | 平台凭据读写 |
-| GET | `/api/tools` | 外部工具列表（安装 / 启用状态 + 下载任务） |
+| GET | `/api/tools` | 外部工具列表（真实检测的安装 / 启用状态 + 下载任务） |
 | POST | `/api/tools/download/{name}` | 后台下载安装外部工具（subfinder / naabu / httpx / oneforall） |
 | GET | `/api/tools/status` | 下载任务状态快照 |
 | POST | `/api/tools/enable/{name}` | 启用已安装工具（写入 tool_* 配置） |
+| POST | `/api/tools/detect/{name}` | 立即重新检测单个工具的可用性（PATH + 身份校验） |
 | POST | `/api/settings/verify` | 在线验证平台 Key（`{"name":"fofa_key"}`，keys 可选） |
 | GET | `/login` | 登录页（未登录访问任意页面自动跳转至此） |
 | POST | `/api/auth/login` | 登录（`{"password":"..."}`，成功签发会话 Cookie） |
+| GET | `/api/auth/first-password` | 首次启动密码一次性展示（匿名，读取即清除；已登录后返回空） |
 | POST | `/api/auth/logout` | 退出登录 |
 | POST | `/api/auth/password` | 修改密码（`{"old":"...","new":"..."}`，其他会话全部失效） |
 | GET | `/api/update/check` | 检查 GitHub 最新 Release（返回是否有新版本与更新说明） |

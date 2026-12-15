@@ -28,16 +28,19 @@ import (
 var loginPage []byte
 
 const (
-	authUsername      = "zichan"         // 固定管理账户名（单账户部署）
-	settingAuthPass   = "auth_pass"      // settings 键：bcrypt 密码哈希
-	settingAuthSecret = "auth_secret"    // settings 键：会话签名密钥（hex）
-	sessionCookie     = "zichan_session" // 会话 Cookie 名
-	sessionTTL        = 12 * time.Hour   // 会话有效期
-	maxLoginFails     = 5                // 连续失败锁定阈值
-	loginLockDur      = time.Minute      // 锁定时长
+	authUsername      = "zichan"            // 固定管理账户名（单账户部署）
+	settingAuthPass   = "auth_pass"         // settings 键：bcrypt 密码哈希
+	settingAuthSecret = "auth_secret"       // settings 键：会话签名密钥（hex）
+	settingAuthPend   = "auth_pending_pass" // settings 键：首次密码一次性展示（登录页读取后立即删除）
+	sessionCookie     = "zichan_session"    // 会话 Cookie 名
+	sessionTTL        = 12 * time.Hour      // 会话有效期
+	maxLoginFails     = 5                   // 连续失败锁定阈值
+	loginLockDur      = time.Minute         // 锁定时长
 )
 
 // firstLoginBanner 首次生成密码时打印的醒目提示（{{ADDR}}/{{PASSWORD}} 由代码填充）。
+// 同一密码也临时透出到登录页展示（auth_pending_pass，首次登录成功后立即清除），
+// 容器部署下控制台日志易被忽略/乱码，网页通道兜底。
 const firstLoginBanner = `
 ==============================================================
   首次启动已自动生成管理账户，请立即记录（明文仅显示这一次）：
@@ -61,7 +64,8 @@ type authManager struct {
 }
 
 // newAuthManager 初始化认证：确保签名密钥存在；密码缺失时生成随机密码
-// 并醒目打印到控制台（仅首次）。addr 为监听地址，用于提示信息。
+// 并醒目打印到控制台（仅首次），同时临时存入 auth_pending_pass 供登录页
+// 一次性展示（成功登录后立即清除）。addr 为监听地址，用于提示信息。
 func newAuthManager(st *store.Store, addr string) (*authManager, error) {
 	a := &authManager{store: st}
 	secret, err := st.GetSetting(settingAuthSecret)
@@ -95,6 +99,11 @@ func newAuthManager(st *store.Store, addr string) (*authManager, error) {
 			return nil, err
 		}
 		if err := st.SetSetting(settingAuthPass, string(h)); err != nil {
+			return nil, err
+		}
+		// 网页通道：明文临时落 auth_pending_pass，登录页匿名读取（读后即删）。
+		// 与横幅同一明文，两个通道谁先被看到都行；登录成功即作废。
+		if err := st.SetSetting(settingAuthPend, pw); err != nil {
 			return nil, err
 		}
 		fmt.Print(strings.ReplaceAll(strings.ReplaceAll(firstLoginBanner,
@@ -164,6 +173,8 @@ func (a *authManager) changePassword(newPass string) error {
 	a.failN = 0
 	a.lockUntil = time.Time{}
 	a.mu.Unlock()
+	// 改密后首次密码透出键必然过时（若尚未被读取），一并清除。
+	a.clearPendingPassword()
 	return nil
 }
 
@@ -225,7 +236,7 @@ func (a *authManager) validRequest(r *http.Request) bool {
 func allowPath(p string) bool {
 	switch p {
 	case "/login", "/style.css", "/app.js", "/diff.js", "/favicon.ico",
-		"/api/auth/login", "/api/auth/logout":
+		"/api/auth/login", "/api/auth/logout", "/api/auth/first-password":
 		return true
 	}
 	return false
@@ -274,8 +285,38 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, msg)
 		return
 	}
+	// 登录成功：首次密码已完成使命，清除网页透出键（幂等）。
+	s.Auth.clearPendingPassword()
 	http.SetCookie(w, s.Auth.cookie())
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// clearPendingPassword 清除首次密码透出键（成功登录 / 修改密码后调用；幂等）。
+func (a *authManager) clearPendingPassword() {
+	_ = a.store.DeleteSetting(settingAuthPend)
+}
+
+// handleFirstPassword GET /api/auth/first-password —— 首次启动密码的网页透出通道。
+// 匿名可访问（登录页脚本调用）；仅当 auth_pending_pass 存在时返回明文并**立即删除**
+// （一次性展示：刷新页面不再出现，登录成功也会清除）。正常改过密码的实例该键不存在，
+// 返回 ok=false，前端静默处理。
+func (s *Server) handleFirstPassword(w http.ResponseWriter, r *http.Request) {
+	if s.Auth == nil {
+		writeJSON(w, 200, map[string]bool{"ok": false})
+		return
+	}
+	a := s.Auth
+	a.mu.Lock()
+	pw, err := a.store.GetSetting(settingAuthPend)
+	if err == nil && pw != "" {
+		_ = a.store.DeleteSetting(settingAuthPend)
+	}
+	a.mu.Unlock()
+	if pw == "" {
+		writeJSON(w, 200, map[string]bool{"ok": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "password": pw})
 }
 
 // handleLogout POST /api/auth/logout —— 清除会话 Cookie（服务端令牌按时间自然过期）。

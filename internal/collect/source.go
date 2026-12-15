@@ -24,6 +24,11 @@ func RunSubdomainSources(ctx context.Context, proj *model.Project, tgt *Target, 
 	if !tgt.IsIP && tgt.Root != "" {
 		seen[tgt.Root] = true // 根域名本身也是资产
 	}
+	// 单目标候选主机上限：crt.sh 等被动源对知名域可能返回数万条历史
+	// 记录（含大量已死域名），后续解析/探测成本线性放大且无收益
+	// （P41 容器实测 example.com 拖出 4 万候选）。超限后新源直接跳过。
+	const hostCap = 20000
+	capHit := false
 	var mu sync.Mutex
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
@@ -53,6 +58,15 @@ func RunSubdomainSources(ctx context.Context, proj *model.Project, tgt *Target, 
 		}
 		if c == nil {
 			continue
+		}
+		mu.Lock()
+		full := len(seen) >= hostCap
+		if full {
+			capHit = true
+		}
+		mu.Unlock()
+		if full {
+			break // 已达上限，不再启动更多源
 		}
 		select {
 		case <-ctx.Done():
@@ -85,6 +99,9 @@ func RunSubdomainSources(ctx context.Context, proj *model.Project, tgt *Target, 
 		}(name, c)
 	}
 	wg.Wait()
+	if capHit {
+		opt.Logf("[subdomain] %s 候选主机达到上限 %d，后续源已跳过（防解析/探测成本爆炸）", tgt.Root, hostCap)
+	}
 	return finalizeHosts(seen)
 }
 

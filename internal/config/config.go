@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -85,6 +86,11 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.normalize()
+	// 容器内默认监听 0.0.0.0（否则端口映射后宿主机无法访问）；
+	// 显式配置/ZICHAN_HOST 时以配置与环境变量为准。
+	if runtime.GOOS != "windows" && cfg.Server.Host == "127.0.0.1" && os.Getenv("ZICHAN_HOST") == "" {
+		cfg.Server.Host = "0.0.0.0"
+	}
 	// 环境变量覆盖（便于容器化部署）。
 	if v := os.Getenv("ZICHAN_HOST"); v != "" {
 		cfg.Server.Host = v

@@ -151,14 +151,41 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "该项目已有扫描正在进行")
 		return
 	}
+	// 扫描 ctx 注册进 Server.cancels：POST /api/projects/{id}/scan/stop 可取消
+	// （60 分钟兜底超时 + 手动取消双保险，防慢源卡死无法回收，见 P41）。
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+	s.cancels.Store(p.ID, cancel)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+		defer s.cancels.Delete(p.ID)
 		defer cancel()
 		if _, err := s.Pipeline.Scan(ctx, p); err != nil {
 			engine.LogRequest("SCAN", p.Name, 500)
 		}
 	}()
 	writeJSON(w, 202, map[string]string{"status": "started"})
+}
+
+// handleStopScan POST /api/projects/{id}/scan/stop —— 取消项目进行中的扫描。
+// 通过 ctx 取消让流水线尽快收敛（采集器/解析均带 ctx 检查），
+// 随后扫描按取消错误收尾：run 置 error、项目状态释放回 idle。
+func (s *Server) handleStopScan(w http.ResponseWriter, r *http.Request) {
+	id := pathID(r)
+	if p, err := s.Store.GetProject(id); err == nil && p.Status != "running" {
+		writeErr(w, 409, "该项目没有正在进行的扫描")
+		return
+	}
+	c, ok := s.cancels.Load(id)
+	if !ok {
+		// 无在册 ctx（进程重启后状态残留等）：直接释放项目状态，恢复可扫描。
+		if _, err := s.Store.UpdateProjectStatusCAS(id, "running", "idle"); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]string{"status": "released"})
+		return
+	}
+	c.(context.CancelFunc)()
+	writeJSON(w, 200, map[string]string{"status": "stopping"})
 }
 
 // handleListRuns GET /api/projects/{id}/runs

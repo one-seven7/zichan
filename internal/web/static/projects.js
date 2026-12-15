@@ -51,6 +51,7 @@ async function showProjectForm(id) {
   let sources = [];
   try { sources = JSON.parse(p.sources_json || '[]'); } catch {}
   if (!sources.length && !id) sources = ['subfinder', 'crtsh', 'dnsbrute', 'resolve', 'portscan', 'httpx'];
+  const srcHint = `<div class="muted" style="font-size:12px;margin-top:4px">⚠️ 勾选任意子域名发现源（subfinder / crtsh / dnsbrute 等）时必须同时勾选 resolve——发现源只产出候选域名，须经 DNS 解析才能形成资产（缺失时扫描自动补跑解析）。</div>`;
   $('#modal').innerHTML = `
   <div class="modal-mask" onclick="if(event.target===this)closeModal()">
     <div class="modal">
@@ -62,7 +63,7 @@ async function showProjectForm(id) {
           <textarea name="targets" required placeholder="example.com&#10;1.2.3.4">${esc(p.targets_raw)}</textarea></div>
         <div class="field"><label>采集源</label><div class="checks">
           ${SOURCES.map((s) => `<label><input type="checkbox" name="src" value="${s.id}" ${sources.includes(s.id) ? 'checked' : ''}>${s.label}</label>`).join('')}
-        </div></div>
+        </div>${srcHint}</div>
         <div class="field"><label>定时重扫间隔（分钟，0 = 不自动）</label>
           <input name="interval_min" type="number" min="0" value="${p.interval_min || 0}"></div>
         <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>

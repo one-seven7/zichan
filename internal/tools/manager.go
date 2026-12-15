@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,9 +23,22 @@ import (
 	"zichan/internal/notify"
 )
 
+// goPlatform 当前平台的资产平台段（GOOS_GOARCH，如 windows_amd64 / linux_amd64），
+// 用于按运行平台挑选官方 Release 包（Windows 下 .exe / Linux 下无扩展名二进制），
+// 保证容器（Linux）里在线下载安装的工具可直接执行。
+var goPlatform = runtime.GOOS + "_" + runtime.GOARCH
+
+// exeExt 当前平台可执行文件名（Windows 为 subfinder.exe，Linux 为 subfinder）。
+var exeExt = func() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}()
+
 // Kind 安装包类型。
 const (
-	KindExe    = "exe"    // Release zip 内含单个 .exe
+	KindExe    = "exe"    // Release zip 内含单个可执行文件（Windows 为 .exe，类 Unix 为无扩展名二进制）
 	KindPython = "python" // 源码 zip，需 Python 运行（OneForAll）
 )
 
@@ -34,7 +48,7 @@ type Spec struct {
 	Label   string   // 前端显示名
 	Kind    string   // KindExe / KindPython
 	Repo    string   // GitHub 仓库（owner/name）；非空时先解析最新 Release 资产地址
-	AssetRE string   // 最新版资产名匹配正则（与 Repo 配合，选中 Windows amd64 包）
+	AssetRE string   // 最新版资产名匹配正则（%s 为 goPlatform，如 windows_amd64 / linux_amd64）
 	URLs    []string // 静态下载地址兜底（直连优先，镜像兜底）
 	Entry   string   // 期望产物：exe 文件名 / python 入口文件名
 	Note    string   // 安装提示（如 Windows 依赖）
@@ -46,47 +60,48 @@ var mirrorPrefixes = []string{
 	"https://gh-proxy.com/",
 }
 
-// Catalog 内置可下载工具目录。
+// Catalog 内置可下载工具目录。资产命名与兜底地址按运行平台展开（%s = GOOS_GOARCH）：
+// Windows 下载 *_windows_amd64.zip（产物 .exe），Linux/容器下载 *_linux_amd64.zip（产物无扩展名二进制）。
 var Catalog = []Spec{
 	{
 		Name:    "subfinder",
 		Label:   "subfinder 子域名枚举",
 		Kind:    KindExe,
 		Repo:    "projectdiscovery/subfinder",
-		AssetRE: `(?i)^subfinder_.+_windows_amd64\.zip$`,
+		AssetRE: `(?i)^subfinder_.+_%s\.zip$`,
 		URLs: []string{
 			// 已知好版本兜底：GitHub 解析失败（网络抖动）时仍能拼版本化地址走镜像；
 			// 动态解析正常时优先用解析结果，此地址仅作候选，发版后需手动更新
-			"https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_windows_amd64.zip",
+			"https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_%s.zip",
 			// 旧式无版本地址最后兜底（新版 Release 已 404，官方若恢复命名则自动生效）
-			"https://github.com/projectdiscovery/subfinder/releases/latest/download/subfinder_windows_amd64.zip",
+			"https://github.com/projectdiscovery/subfinder/releases/latest/download/subfinder_%s.zip",
 		},
-		Entry: "subfinder.exe",
+		Entry: "subfinder" + exeExt,
 	},
 	{
 		Name:    "naabu",
 		Label:   "naabu 端口扫描",
 		Kind:    KindExe,
 		Repo:    "projectdiscovery/naabu",
-		AssetRE: `(?i)^naabu_.+_windows_amd64\.zip$`,
+		AssetRE: `(?i)^naabu_.+_%s\.zip$`,
 		URLs: []string{
-			"https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu_2.8.0_windows_amd64.zip",
-			"https://github.com/projectdiscovery/naabu/releases/latest/download/naabu_windows_amd64.zip",
+			"https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu_2.8.0_%s.zip",
+			"https://github.com/projectdiscovery/naabu/releases/latest/download/naabu_%s.zip",
 		},
-		Entry: "naabu.exe",
-		Note:  "Windows 下部分扫描模式需要 Npcap，缺失时 naabu 会自动降级",
+		Entry: "naabu" + exeExt,
+		Note:  "Windows 下部分扫描模式需要 Npcap，缺失时 naabu 会自动降级；Linux 容器部署需 NET_RAW/NET_ADMIN 能力（见 README Docker 章节）",
 	},
 	{
 		Name:    "httpx",
 		Label:   "httpx HTTP 探测（projectdiscovery）",
 		Kind:    KindExe,
 		Repo:    "projectdiscovery/httpx",
-		AssetRE: `(?i)^httpx_.+_windows_amd64\.zip$`,
+		AssetRE: `(?i)^httpx_.+_%s\.zip$`,
 		URLs: []string{
-			"https://github.com/projectdiscovery/httpx/releases/download/v1.13.1/httpx_1.13.1_windows_amd64.zip",
-			"https://github.com/projectdiscovery/httpx/releases/latest/download/httpx_windows_amd64.zip",
+			"https://github.com/projectdiscovery/httpx/releases/download/v1.13.1/httpx_1.13.1_%s.zip",
+			"https://github.com/projectdiscovery/httpx/releases/latest/download/httpx_%s.zip",
 		},
-		Entry: "httpx.exe",
+		Entry: "httpx" + exeExt,
 	},
 	{
 		Name:  "oneforall",
@@ -96,8 +111,21 @@ var Catalog = []Spec{
 			"https://github.com/shmilylty/OneForAll/archive/refs/heads/master.zip",
 		},
 		Entry: "oneforall.py",
-		Note:  "需本机已安装 Python，启用后首次使用建议先 pip install -r requirements.txt",
+		Note:  "需本机已安装 Python3（容器镜像已内置），启用后首次使用建议先 pip install -r requirements.txt",
 	},
+}
+
+func init() {
+	// 展开资产名正则与兜底地址中的平台占位符。
+	for i := range Catalog {
+		s := &Catalog[i]
+		if s.AssetRE != "" {
+			s.AssetRE = fmt.Sprintf(s.AssetRE, goPlatform)
+		}
+		for j := range s.URLs {
+			s.URLs[j] = fmt.Sprintf(s.URLs[j], goPlatform)
+		}
+	}
 }
 
 // GetSpec 按名取下载规格。
@@ -268,7 +296,7 @@ func (m *Manager) download(spec Spec, job *Job) (string, error) {
 }
 
 // latestTagURL 通过 releases/latest 的 302 重定向解析最新 tag，
-// 按 projectdiscovery 命名惯例拼出 <tool>_<版本>_windows_amd64.zip 资产地址。
+// 按 projectdiscovery 命名惯例拼出 <tool>_<版本>_<GOOS>_<GOARCH>.zip 资产地址。
 // 关键点：**不跟随重定向**直接读 Location 头（302 秒回）——若跟随到
 // /releases/tag/<tag> HTML 页面，国内网络常 20s 超时（实测踩坑）。
 // 不依赖 api.github.com（限流更宽松）；任一步失败返回空串。
@@ -303,7 +331,7 @@ func latestTagURL(spec Spec) string {
 		return ""
 	}
 	ver := strings.TrimPrefix(tag, "v")
-	asset := fmt.Sprintf("%s_%s_windows_amd64.zip", spec.Name, ver)
+	asset := fmt.Sprintf("%s_%s_%s.zip", spec.Name, ver, goPlatform)
 	return "https://github.com/" + spec.Repo + "/releases/download/" + tag + "/" + asset
 }
 
@@ -457,7 +485,9 @@ func (w watchdogReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// extractExe 从 zip 中提取目标 exe 到安装目录。
+// extractExe 从 zip 中提取目标可执行文件到安装目录：
+// Windows 按 subfinder.exe 等名字匹配；类 Unix 产物无扩展名（subfinder/naabu/httpx），
+// 同时兜底匹配 zip 内唯一可执行文件，并补执行位保证可直接运行。
 func (m *Manager) extractExe(spec Spec, zipPath string) (string, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -465,9 +495,15 @@ func (m *Manager) extractExe(spec Spec, zipPath string) (string, error) {
 	}
 	defer r.Close()
 	dst := filepath.Join(m.dir, spec.Entry)
+	isExe := func(name string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(filepath.Base(name), spec.Entry)
+		}
+		return filepath.Base(name) == spec.Entry
+	}
 	found := false
 	for _, f := range r.File {
-		if f.FileInfo().IsDir() || !strings.EqualFold(filepath.Base(f.Name), spec.Entry) {
+		if f.FileInfo().IsDir() || !isExe(f.Name) {
 			continue
 		}
 		if err := copyZipEntry(f, dst); err != nil {
@@ -477,7 +513,31 @@ func (m *Manager) extractExe(spec Spec, zipPath string) (string, error) {
 		break
 	}
 	if !found {
-		return "", fmt.Errorf("压缩包内未找到 %s", spec.Entry)
+		// 兜底：zip 内只有一个可执行文件时直接采用（官方改包名也能装）。
+		var only *zip.File
+		for _, f := range r.File {
+			if f.FileInfo().IsDir() || strings.HasSuffix(strings.ToLower(f.Name), ".txt") ||
+				strings.HasSuffix(strings.ToLower(f.Name), ".md") || strings.HasSuffix(strings.ToLower(f.Name), ".LICENSE") {
+				continue
+			}
+			if only != nil {
+				return "", fmt.Errorf("压缩包内未找到 %s 且存在多个候选文件", spec.Entry)
+			}
+			only = f
+		}
+		if only == nil {
+			return "", fmt.Errorf("压缩包内未找到 %s", spec.Entry)
+		}
+		if err := copyZipEntry(only, dst); err != nil {
+			return "", err
+		}
+		found = true
+	}
+	if runtime.GOOS != "windows" {
+		// 类 Unix：补执行位，否则「启用」后扫描调用会 permission denied。
+		if fi, e := os.Stat(dst); e == nil {
+			_ = os.Chmod(dst, fi.Mode()|0o111)
+		}
 	}
 	return dst, nil
 }

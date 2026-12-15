@@ -54,13 +54,13 @@ var defaultSources = []string{
 // 阶段权重：子域名 30%、解析 15%、端口 20%、HTTP 15%、测绘 10%、入库 10%。
 // 每完成一个目标的某阶段推进 (该阶段权重/目标数)。
 type progressTracker struct {
-	st       *store.Store
-	runID    int64
-	total    int
-	cur      int
-	mu       sync.Mutex
-	done     float64 // 已累积的阶段权重
-	unit     map[string]float64
+	st    *store.Store
+	runID int64
+	total int
+	cur   int
+	mu    sync.Mutex
+	done  float64 // 已累积的阶段权重
+	unit  map[string]float64
 }
 
 func newProgressTracker(st *store.Store, runID int64, total int) *progressTracker {
@@ -69,8 +69,8 @@ func newProgressTracker(st *store.Store, runID int64, total int) *progressTracke
 	}
 	t := &progressTracker{st: st, runID: runID, total: total, unit: map[string]float64{}}
 	for _, w := range []struct {
-		name  string
-		wei   float64
+		name string
+		wei  float64
 	}{{"sub", 30}, {"resolve", 15}, {"port", 20}, {"http", 15}, {"cyber", 10}, {"persist", 10}} {
 		t.unit[w.name] = w.wei / float64(total)
 	}
@@ -233,7 +233,25 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (*ScanSummary,
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
 		}
-		out := p.scanTarget(ctx, proj, tgt, enabled, opt, resolver, keys, prog)
+		// 兜底（P44）：发现类源（subfinder/crtsh/dnsbrute 等）只产出候选域名，
+		// 最终资产必须经 resolve（DNS 解析）产出；用户只勾发现源不勾 resolve 时
+		// 扫描恒为 0 条资产（容器实测踩坑）。此处自动补跑解析并在日志说明。
+		hasDiscovery, hasResolve := false, false
+		for _, s := range enabled {
+			switch s {
+			case collect.SrcSubfinder, collect.SrcCrtsh, collect.SrcDNSBrute, collect.SrcOneForAll,
+				collect.SrcCertspotter, collect.SrcChinaz, collect.SrcIntelX, collect.SrcURLScan:
+				hasDiscovery = true
+			case collect.SrcResolve:
+				hasResolve = true
+			}
+		}
+		scanSources := enabled
+		if hasDiscovery && !hasResolve {
+			scanSources = append(append([]string{}, enabled...), collect.SrcResolve)
+			logLine(proj.Name, "提示: 已勾选子域名发现源但未勾选 resolve，域名无法解析成资产，本轮自动补充 DNS 解析（可在项目设置中显式勾选）")
+		}
+		out := p.scanTarget(ctx, proj, tgt, scanSources, opt, resolver, keys, prog)
 		toolCalls += len(enabled)
 		merge(out)
 	}

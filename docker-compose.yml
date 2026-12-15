@@ -1,0 +1,30 @@
+# zichan Docker Compose（可选）：docker compose up -d 即可起服务。
+# 数据持久化落具名卷 zichan_data（容器重建不丢项目/资产/Key）；
+# 也可改成宿主机目录绑定：./data:/app/data（注意 Windows 下 SQLite 性能会略降）。
+services:
+  zichan:
+    build: .
+    image: zichan:latest
+    container_name: zichan
+    restart: unless-stopped
+    ports:
+      - "9447:9447" # 宿主机端口:容器端口，改宿主机侧即可换端口
+    environment:
+      TZ: Asia/Shanghai
+      # 容器内已默认 0.0.0.0:9447，如需调整：
+      # ZICHAN_HOST: 0.0.0.0
+      # ZICHAN_PORT: 9447
+    volumes:
+      - zichan_data:/app/data
+      - zichan_logs:/app/logs
+    # 端口扫描（naabu SYN 模式）需要原始套接字能力：
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    # 避免某些内核下 seccomp 拦截原始套接字/系统探测。
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  zichan_data:
+  zichan_logs:
