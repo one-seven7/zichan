@@ -258,7 +258,7 @@ async function viewSettings() {
   const saveBar = '<div style="margin-top:16px"><button class="btn primary" type="submit">保存</button></div>';
   app.innerHTML = `
   <h2>设置</h2>
-  <div class="panel" style="max-width:680px">
+  <div class="panel">
     <div class="tabs" id="setTabs">
       ${SETTING_TABS.map((t) => `<button type="button" class="tab${t.id === 'keys' ? ' active' : ''}" data-tab="${t.id}" onclick="switchSetTab('${t.id}')">${esc(t.label)}</button>`).join('')}
     </div>
