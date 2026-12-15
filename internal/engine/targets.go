@@ -53,6 +53,8 @@ func NormalizeTargets(in []string) []string {
 }
 
 // webPorts 值得做 HTTP 探测的端口（启发式）。
+// v6.4.2 扩充：与 collect.TopPorts 扩充对齐（8888 宝塔/Jenkins、8899、8181、
+// K8s/中间件高位 Web 口等），保证端口扫描发现的开放端口尽可能生成探测端点。
 var webPorts = map[int]bool{
 	80: true, 81: true, 443: true, 4443: true, 2082: true, 2083: true,
 	3000: true, 5000: true, 5001: true, 7001: true, 8000: true, 8001: true,
@@ -60,6 +62,16 @@ var webPorts = map[int]bool{
 	8089: true, 8090: true, 8091: true, 8443: true, 8444: true, 8848: true,
 	9000: true, 9001: true, 9090: true, 9091: true, 9443: true, 9999: true,
 	10000: true, 18080: true, 28017: true, 50000: true, 50070: true, 65001: true,
+	// v6.4.2 扩充
+	3001: true, 4200: true, 6080: true, 7443: true, 8028: true, 8032: true,
+	8042: true, 8060: true, 8069: true, 8082: true, 8083: true, 8084: true,
+	8085: true, 8086: true, 8087: true, 8088: true, 8123: true, 8181: true,
+	8222: true, 8280: true, 8383: true, 8480: true, 8484: true, 8545: true,
+	8880: true, 8888: true, 8889: true, 8899: true, 8983: true, 9002: true,
+	9080: true, 9081: true, 9527: true, 10001: true, 10004: true, 10080: true,
+	10092: true, 10443: true, 10444: true, 15672: true, 18001: true,
+	18081: true, 18082: true, 19888: true, 28080: true, 38080: true,
+	48080: true,
 }
 
 // schemeForPort 按端口猜测协议。

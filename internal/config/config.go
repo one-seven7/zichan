@@ -68,6 +68,15 @@ func Default() *Config {
 // Addr 返回监听地址。
 func (c *Config) Addr() string { return fmt.Sprintf("%s:%d", c.Server.Host, c.Server.Port) }
 
+// DatabaseDir 返回数据库文件所在目录（数据目录；相对路径时按工作目录解析）。
+func (c *DatabaseConfig) Dir() string {
+	d := filepath.Dir(c.Path)
+	if d == "." || d == "" {
+		return "."
+	}
+	return d
+}
+
 // Load 从 path 加载配置；文件不存在时创建默认配置文件。
 func Load(path string) (*Config, error) {
 	cfg := Default()

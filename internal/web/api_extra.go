@@ -151,6 +151,7 @@ type settingsPayload struct {
 	ScreenshotEnabled  string `json:"screenshot_enabled"`
 	SensitiveEnabled   string `json:"sensitive_enabled"`
 	EventRetentionDays string `json:"event_retention_days"`
+	PortRange          string `json:"port_range"` // 端口扫描范围（如 "80,443,1000-2000"，空 = 内置默认端口表）
 }
 
 // settingFields 配置键 -> payload 字段（knownSettings 之外的 tool_* 键允许自由文本）。
@@ -178,6 +179,7 @@ var settingFields = []struct {
 	{"screenshot_enabled", "text", func(p *settingsPayload) string { return p.ScreenshotEnabled }},
 	{"sensitive_enabled", "text", func(p *settingsPayload) string { return p.SensitiveEnabled }},
 	{"event_retention_days", "text", func(p *settingsPayload) string { return p.EventRetentionDays }},
+	{"port_range", "text", func(p *settingsPayload) string { return p.PortRange }},
 }
 
 // knownSettings 全部支持的平台凭据 / 工具路径名（settings 表键名）。

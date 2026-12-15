@@ -18,9 +18,10 @@ import (
 
 // Pipeline 扫描流水线。
 type Pipeline struct {
-	Store  *store.Store
-	Cfg    *EngineConfig
-	DBPath string // 数据库文件路径（截图目录 = 同目录下 screenshots/）
+	Store   *store.Store
+	Cfg     *EngineConfig
+	DBPath  string // 数据库文件路径（截图目录 = 同目录下 screenshots/）
+	DataDir string // 数据目录（数据库所在目录；子域名字典自定义词条 = 该目录下 dict_subdomains_custom.txt）
 }
 
 // EngineConfig 引擎运行参数（来自应用配置）。
@@ -31,6 +32,15 @@ type EngineConfig struct {
 	PortConcurrency int
 	DNSConcurrency  int
 	MaxTargets      int
+	PortSpec        string // 自定义端口范围（设置页 port_range，如 "1-65535"；空 = 内置 TopPorts）
+}
+
+// PortList 返回本轮端口扫描的端口列表：设置页自定义范围优先，空则回退内置 TopPorts。
+func (c *EngineConfig) PortList() []int {
+	if ports := collect.ParsePortSpec(c.PortSpec); len(ports) > 0 {
+		return ports
+	}
+	return collect.TopPorts
 }
 
 // ScanSummary 一次扫描的结果摘要。
@@ -161,8 +171,6 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (*ScanSummary,
 		PortTimeout:     p.Cfg.PortTimeout,
 		PortConcurrency: p.Cfg.PortConcurrency,
 		DNSConcurrency:  p.Cfg.DNSConcurrency,
-		TopPorts:        collect.TopPorts,
-		Dictionary:      collect.DictLines(),
 		Progress:        func(msg string) { logLine(proj.Name, msg) },
 	}
 	var enabled []string
@@ -178,6 +186,13 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (*ScanSummary,
 		return fail(err)
 	}
 	setting := func(name string) string { return settings[name] }
+	// v6.4.2 覆盖面增强：设置页可自定义端口扫描范围（如 1-65535 全端口）；
+	// 子域名字典支持 data/dict_subdomains_custom.txt 自定义词条（随库目录加载）。
+	if spec := strings.TrimSpace(setting("port_range")); spec != "" {
+		p.Cfg.PortSpec = spec
+	}
+	opt.TopPorts = p.Cfg.PortList()
+	opt.Dictionary = collect.DictLines(p.DataDir)
 	collect.HookSources(setting)
 	keys := map[string]string{
 		"fofa_email":        setting("fofa_email"), // 兼容遗留配置（非空时走旧版 email:key 认证）

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +61,52 @@ var TopPorts = []int{
 	8080, 8081, 8089, 8090, 8161, 8443, 8444, 8500, 8848, 9000, 9001, 9042,
 	9090, 9091, 9092, 9200, 9300, 9418, 9999, 10000, 11211, 18080, 27017,
 	28017, 50000, 50070, 61616,
+	// v6.4.2 扩充：Web 通用端口（8888 宝塔/Jenkins、8899、8880、8181 等）
+	1194, 3001, 4200, 4243, 6080, 7199, 7443, 7474, 8028, 8032, 8042, 8060,
+	8069, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8123, 8181, 8222, 8280,
+	8333, 8383, 8480, 8484, 8545, 8880, 8883, 8888, 8889, 8899, 8983, 9002,
+	9030, 9080, 9081, 9443, 9527, 9864, 9868, 9870,
+	// 高位 Web / 中间件 / 云原生（K8s kubelet、Hadoop 新版 Web、RabbitMQ 管理口等）
+	10001, 10004, 10080, 10092, 10443, 10444, 15672, 18001, 18081, 18082,
+	19888, 28080, 29017, 38080, 48080, 61613,
+}
+
+// ParsePortSpec 解析端口范围描述（如 "80,443,1000-2000" / "1-65535"）为端口列表。
+// 支持逗号分隔的多段、每段为单端口或 a-b 闭区间；非法片段忽略；
+// 超范围（<1 或 >65535）忽略；返回升序去重列表。空串返回 nil（调用方回退内置 TopPorts）。
+func ParsePortSpec(spec string) []int {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil
+	}
+	seen := map[int]bool{}
+	var out []int
+	for _, part := range strings.Split(spec, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if lo, hi, ok := strings.Cut(part, "-"); ok {
+			a, e1 := strconv.Atoi(strings.TrimSpace(lo))
+			b, e2 := strconv.Atoi(strings.TrimSpace(hi))
+			if e1 != nil || e2 != nil || a < 1 || b > 65535 || a > b {
+				continue
+			}
+			for p := a; p <= b; p++ {
+				if !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
+			continue
+		}
+		if n, e := strconv.Atoi(part); e == nil && n >= 1 && n <= 65535 && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	sort.Ints(out)
+	return out
 }
 
 // Collect 对目标的 IP 扫描端口，产出带端口的资产。
@@ -136,7 +184,7 @@ func dialPort(ctx context.Context, ip string, port int, timeout time.Duration) b
 	return true
 }
 
-// dedupPorts 去重并升序排序。
+// dedupPorts 去重并升序排序（sort.Ints，O(n log n)；全端口 65535 个时原冒泡 O(n²) 不可接受）。
 func dedupPorts(ports []int) []int {
 	seen := map[int]bool{}
 	var out []int
@@ -146,12 +194,6 @@ func dedupPorts(ports []int) []int {
 			out = append(out, p)
 		}
 	}
-	for i := 0; i < len(out); i++ {
-		for j := i + 1; j < len(out); j++ {
-			if out[j] < out[i] {
-				out[i], out[j] = out[j], out[i]
-			}
-		}
-	}
+	sort.Ints(out)
 	return out
 }
