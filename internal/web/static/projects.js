@@ -86,7 +86,7 @@ function showImportForm(id) {
       <form onsubmit="return submitImport(event,'${id}')">
         <div class="field"><label>域名 / IP / URL 列表（换行、逗号、分号分隔均可，单次上限 5000 条）</label>
           <textarea name="raw" rows="12" required placeholder="sub.example.com&#10;sub2.example.com,1.2.3.4&#10;https://sub3.example.com:8443/login&#10;1.2.3.4&#10;1.2.3.4:8080">${''}</textarea></div>
-        <div class="muted" style="font-size:12px">域名会自动尝试解析补 IP；泛解析子域自动过滤；已存在的资产只刷新在线时间不会重复入库；导入来源标记为 import。</div>
+        <div class="muted" style="font-size:12px">域名会自动尝试解析补 IP；泛解析子域自动过滤；与项目已扫出资产<b>去重</b>后，对新增条目自动做<b>存活验证 + 端口扫描</b>（DNS 不通记为不开活）；子域前缀自动提取进<b>项目字典</b>，重扫时先扫系统字典再扫项目字典（所有资产收集完后统一去重）；导入来源标记为 import。<a href="#" onclick="return showDictForm('${id}')">编辑项目字典 →</a></div>
         <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>
           <button type="submit" class="btn primary" id="import-submit">导入</button></div>
       </form>
@@ -107,9 +107,12 @@ async function submitImport(ev, id) {
     });
     const parts = [`解析 ${res.parsed} 条`, `入库 ${res.imported} 条`];
     if (res.added != null) parts.push(`新增 ${res.added}`);
-    if (res.duplicate) parts.push(`重复 ${res.duplicate}`);
+    if (res.dedup) parts.push(`与已有资产去重 ${res.dedup}`);
+    if (res.duplicate) parts.push(`同批重复 ${res.duplicate}`);
     if (res.wildcard) parts.push(`泛解析过滤 ${res.wildcard}`);
     if (res.skipped) parts.push(`跳过 ${res.skipped}`);
+    if (res.probe_new) parts.push(`探测新增 ${res.probe_new}`);
+    if (res.probe_dead) parts.push(`不开活 ${res.probe_dead}`);
     toast('导入完成：' + parts.join(' / '));
     closeModal();
     // 已在项目详情页则原地刷新资产列表，否则刷新当前视图。
@@ -165,4 +168,41 @@ async function triggerScan(id) {
 function exportProject(id, type) {
   const q = type ? '?type=' + type : '';
   window.open(`/api/projects/${id}/export${q}`, '_blank');
+}
+
+/* ---------- v6.5 项目字典管理 ---------- */
+
+/* showDictForm 项目子域字典弹窗：先扫系统（内置）字典、再扫该字典，收集结果统一去重 */
+async function showDictForm(id) {
+  let words = [];
+  try {
+    const d = await api(`/api/projects/${id}/dict`);
+    words = d.words || [];
+  } catch (e) { toast('字典加载失败: ' + e.message, true); }
+  $('#modal').innerHTML = `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal">
+      <h3>项目字典（子域前缀）</h3>
+      <form onsubmit="return saveDict(event,'${id}')">
+        <div class="field"><label>词条（每行一个，支持 # 注释；扫描时追加在系统字典之后）</label>
+          <textarea name="words" rows="12" placeholder="oa&#10;vpn&#10;gitlab&#10;jenkins">${esc(words.join('\n'))}</textarea></div>
+        <div class="muted" style="font-size:12px">导入资产时子域前缀会自动提取进本字典；此处也可手动增删。扫描顺序：内置系统字典 → 本字典 → 数据目录 dict_subdomains_custom.txt；多源资产收集完后统一去重。</div>
+        <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="submit" class="btn primary">保存</button></div>
+      </form>
+    </div>
+  </div>`;
+  return false;
+}
+
+/* saveDict 保存项目字典（覆盖式） */
+async function saveDict(ev, id) {
+  ev.preventDefault();
+  const text = ev.target.words.value;
+  try {
+    const r = await api(`/api/projects/${id}/dict`, { method: 'PUT', body: JSON.stringify({ text }) });
+    toast(`字典已保存（${r.words} 条）`);
+    closeModal();
+  } catch (e) { toast(e.message, true); }
+  return false;
 }

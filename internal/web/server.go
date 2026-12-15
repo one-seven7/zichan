@@ -75,6 +75,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}/runs", s.handleListRuns)
 	mux.HandleFunc("GET /api/projects/{id}/assets", s.handleListAssets)
 	mux.HandleFunc("POST /api/projects/{id}/assets/import", s.handleImportAssets)
+	mux.HandleFunc("GET /api/projects/{id}/dict", s.handleGetImportDict)
+	mux.HandleFunc("PUT /api/projects/{id}/dict", s.handlePutImportDict)
 	mux.HandleFunc("PUT /api/projects/{id}/assets/{aid}", s.handleUpdateAssetTags)
 	mux.HandleFunc("GET /api/projects/{id}/assets/tags", s.handleListAssetTags)
 	mux.HandleFunc("GET /api/projects/{id}/assets/host/{host}", s.handleHostDetail)

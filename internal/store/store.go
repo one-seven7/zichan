@@ -87,6 +87,16 @@ var schema = []string{
 		events     INTEGER DEFAULT 0,
 		tool_calls INTEGER DEFAULT 0
 	)`,
+	// v6.5 导入字典：每个项目独立维护一份「导入资产子域前缀」字典，
+	// 重扫时与内置字典合并参与 dnsbrute（先内置后自定义，收集阶段统一去重）。
+	`CREATE TABLE IF NOT EXISTS import_dicts (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id TEXT NOT NULL,
+		word       TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		UNIQUE(project_id, word)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_import_dicts_project ON import_dicts(project_id)`,
 }
 
 // columnMigrations 增量加列迁移（幂等：已存在则跳过，保证重启安全）。

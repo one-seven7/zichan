@@ -15,19 +15,34 @@ import (
 //go:embed dict_subdomains.txt
 var subdomainDict string
 
-// DictLines 返回子域名字典：内置词条 + data/dict_subdomains_custom.txt 自定义词条。
+// DictLines 返回子域名字典：内置词条 + data/dict_subdomains_custom.txt 自定义词条
+// + 调用方叠加词条（可变参数，如项目导入字典），忽略空值与重复、保序先到先得。
 // dataDir 为数据库所在目录（引擎注入），空表示不加载自定义文件。
-func DictLines(dataDir string) []string {
-	builtin := dictLinesOf(subdomainDict)
-	if p := CustomDictPath(dataDir); p != "" {
-		if custom := dictLinesFromFile(p); len(custom) > 0 {
-			if len(builtin) == 0 {
-				return custom
+// 顺序约定（v6.5）：先扫系统（内置）字典，再扫自定义字典，最后扫导入字典；
+// 采集出的资产由引擎统一去重（host|ip|port|service）。
+func DictLines(dataDir string, in ...[]string) []string {
+	merged := dictLinesOf(subdomainDict) // 内置字典在最前
+	seen := map[string]bool{}
+	for _, w := range merged {
+		seen[w] = true
+	}
+	add := func(words []string) {
+		for _, w := range words {
+			w = strings.TrimSpace(w)
+			if w == "" || seen[w] {
+				continue
 			}
-			return append(builtin, custom...)
+			seen[w] = true
+			merged = append(merged, w)
 		}
 	}
-	return builtin
+	if p := CustomDictPath(dataDir); p != "" {
+		add(dictLinesFromFile(p)) // 数据目录旁路自定义字典次之
+	}
+	for _, extra := range in {
+		add(extra) // 调用方叠加词条（导入字典等）殿后
+	}
+	return merged
 }
 
 // dictLinesOf 解析字典文本为词条列表（去空行与 # 注释行）。

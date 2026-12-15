@@ -16,6 +16,7 @@ import (
 
 	"github.com/xuri/excelize/v2"
 
+	"zichan/internal/collect"
 	"zichan/internal/export"
 	"zichan/internal/model"
 	"zichan/internal/store"
@@ -435,6 +436,99 @@ func hostIPsAllWildcard(host, root string, ips []string, resolver *net.Resolver,
 	return true
 }
 
+// ---------- v6.5 导入链路辅助：字典词条提取 / 存活探测 ----------
+
+// probeTarget 待存活验证的导入条目（host:port 已剥离端口尾巴）。
+type probeTarget struct {
+	host string // 域名或 IP 本身
+	isIP bool
+	root string // 归属根（IP = 自身；域名 = 按目标串推断）
+}
+
+// splitProbeTargets 把待验证条目拆成探测目标列表（域名 / 裸 IP，去重）。
+func splitProbeTargets(entries []model.Asset) []probeTarget {
+	seen := map[string]bool{}
+	var out []probeTarget
+	for _, a := range entries {
+		raw := a.Host
+		if raw == "" {
+			raw = a.IP
+		}
+		raw = collect.SanitizeHost(raw)
+		if raw == "" {
+			continue
+		}
+		host, _, isIP, _ := collect.SplitHostPort(raw)
+		if host == "" || seen[host] {
+			continue
+		}
+		seen[host] = true
+		t := probeTarget{host: host, isIP: isIP}
+		if isIP {
+			t.root = host
+		} else {
+			t.root = importRootFor(host, "")
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// importDictWords 从导入资产（与项目已扫出资产去重后的新条目）提取子域前缀词条（v6.5 需求②）：
+// 对每个主机名逐级剥离，产出所有前缀层级，适配三 / 四 / 五级等任意层级域名。
+// 例：a.b.example.com（根 example.com）→ [a.b.example.com, a.b.example, a.b, a]；
+// 无法确定根时保留最后两段作为根、其余层级全量产出。
+func importDictWords(entries []model.Asset) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range entries {
+		h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Host)), ".")
+		if h == "" || !strings.Contains(h, ".") || net.ParseIP(h) != nil {
+			continue
+		}
+		labels := strings.Split(h, ".")
+		// 根段数判定：目标串（Root 为其清洗产物）里能命中的最长后缀；找不到按 2 段兜底。
+		rootLabels := 2
+		for n := 2; n <= len(labels); n++ {
+			cand := strings.Join(labels[len(labels)-n:], ".")
+			if strings.Contains(a.Root, cand) {
+				rootLabels = n
+				break
+			}
+		}
+		for cut := len(labels) - rootLabels; cut >= 1; cut-- {
+			prefix := strings.Join(labels[:cut], ".")
+			if !seen[prefix] {
+				seen[prefix] = true
+				out = append(out, prefix)
+			}
+		}
+	}
+	return out
+}
+
+// mergeDictWords 合并既有词条与新词条（保序去重，新词条追加尾部，上限 5000 防膨胀）。
+func mergeDictWords(prev, added []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(prev)+len(added))
+	for _, w := range prev {
+		if w != "" && !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	for _, w := range added {
+		if w != "" && !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	if len(out) > 5000 {
+		out = out[:5000]
+	}
+	return out
+}
+
 // handleImportAssets POST /api/projects/{id}/assets/import
 // body: {"raw": "a.example.com\nb.example.com,1.2.3.4\nhttps://c.example.com:8443/"}
 // 域名条目尝试 DNS 解析补 IP（整体限时 2 秒，失败不阻塞、按纯域名入库）；
@@ -460,7 +554,8 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	resolver := net.DefaultResolver
 	// 逐条解析形态；域名补 DNS（整体限时，超时后剩余域名按纯域名入库）。
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	// v6.5：该预算同时覆盖后续存活验证，从 2s 放宽到 10s（探测阶段另有 60s 独立上限）。
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	assets := make([]model.Asset, 0, len(tokens))
 	ipsByHost := map[string][]string{}
@@ -514,6 +609,40 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 		seenEntry[ek] = true
 		kept = append(kept, *a)
 	}
+	// v6.5 需求①：与当前项目已扫出资产去重 ——
+	// 域名条目（无端口尾巴）按 host 级去重（扫描入库为「一行一 IP」展开形态，
+	// host 已存在即视为重复）；带端口 / IP 条目按精确键（host|port|ip|service）去重。
+	// 去重后的新条目才进入入库 / 字典 / 存活验证链路。
+	var domainHosts []string
+	for i := range kept {
+		if a := &kept[i]; a.Host != "" && a.Port == 0 {
+			domainHosts = append(domainHosts, a.Host)
+		}
+	}
+	totalKept := len(kept)
+	existingHosts, err := s.Store.ExistsHosts(p.ID, domainHosts)
+	if err != nil {
+		writeErr(w, 500, "读取项目已有资产失败: "+err.Error())
+		return
+	}
+	existing, err := s.Store.GetAssetsByKeys(p.ID, keysOf(kept))
+	if err != nil {
+		writeErr(w, 500, "读取项目已有资产失败: "+err.Error())
+		return
+	}
+	var fresh []model.Asset
+	for _, a := range kept {
+		if a.Host != "" && a.Port == 0 {
+			if existingHosts[a.Host] {
+				continue // 域名已扫出过：重复
+			}
+		} else if _, dup := existing[a.Host+"|"+strconv.Itoa(a.Port)+"|"+a.IP+"|"+a.Service]; dup {
+			continue // 精确键已存在：重复
+		}
+		fresh = append(fresh, a)
+	}
+	kept = fresh
+	existingDedup := totalKept - len(kept) // 与项目已有资产去重掉的条数
 	// 入库：域名条目按「一行一 IP」展开（与扫描资产粒度一致）；无解析结果的域名保持纯域名行。
 	var entries []model.Asset
 	for _, a := range kept {
@@ -532,14 +661,204 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "导入失败: "+err.Error())
 		return
 	}
+	// v6.5 需求②：把去重后新条目的子域前缀合并进项目导入字典（先系统字典后导入字典，重扫时叠加扫描）。
+	if newWords := importDictWords(kept); len(newWords) > 0 {
+		prev, _ := s.Store.GetImportDict(p.ID)
+		if merged := mergeDictWords(prev, newWords); len(merged) > len(prev) {
+			if err := s.Store.SetImportDict(p.ID, merged); err != nil {
+				fmt.Printf("[导入字典] 写入失败（不影响导入）: %v\n", err)
+			}
+		}
+	}
+
+	// v6.5 需求①：对去重后的导入资产做存活验证 —— DNS 解析 + TCP 端口扫描 + HTTP 指纹。
+	// 产物按「一行一 IP:端口」展开入库（Source=import）；整体限时 60s，不阻塞导入响应。
+	var probeAssets []model.Asset
+	var probeDead int
+	{
+		targets := splitProbeTargets(kept)
+		hosts := make([]string, 0, len(targets))
+		for _, t := range targets {
+			if !t.isIP {
+				hosts = append(hosts, t.host)
+			}
+		}
+		pctx, pcancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer pcancel()
+		alive := collect.ProbeHostsAlive(pctx, hosts, 20, 5*time.Second, 2000)
+		for _, t := range targets {
+			if ctx.Err() != nil || pctx.Err() != nil {
+				break // 请求取消或探测超时：剩余条目按原样入库，不再验证
+			}
+			if t.isIP {
+				list, _ := importExpandIP(ctx, p.ID, t.root, []string{t.host})
+				probeAssets = append(probeAssets, list...)
+				continue
+			}
+			ips := alive[t.host]
+			if len(ips) == 0 {
+				probeDead++
+				continue // DNS 解析失败 = 不存活，仅保留原始导入条目
+			}
+			emit := func(host, ip string, port int) {
+				a := model.Asset{ProjectID: p.ID, Root: t.root, Host: host, IP: ip, Port: port, Service: collect.ServiceName(port), Source: collect.SrcImport}
+				if collect.IsWebPort(port) {
+					if assets := collect.ProbeHTTPEndpoint(pctx, host, ip, port, 5*time.Second); len(assets) > 0 {
+						a.Scheme, a.Title, a.Server, a.StatusCode = assets[0].Scheme, assets[0].Title, assets[0].Server, assets[0].StatusCode
+					}
+				}
+				probeAssets = append(probeAssets, a)
+			}
+			_, portTail, hasPort := importPortTail(kept, t.host)
+			for _, ip := range ips {
+				if hasPort {
+					emit(t.host, ip, portTail) // 导入条目带明确端口：仅验证该端口
+					continue
+				}
+				for _, port := range collect.ProbeTCPPorts(pctx, ip) {
+					emit(t.host, ip, port)
+				}
+			}
+		}
+	}
+	// 探测产物入库（失败不影响导入主流程）。
+	_, _ = s.Store.ImportDomains(p.ID, toPtrAssets(probeAssets))
 	// 记一条导入事件，事件流可见（run_id=0 表示非扫描产生）。
 	_ = s.Store.InsertEvent(&model.AssetEvent{
 		ProjectID: p.ID, Type: "first_seen",
-		Detail: fmt.Sprintf("手工导入 %d 条资产（解析 %d / 新增 %d / 跳过 %d / 泛解析过滤 %d）",
-			len(entries), parsed, added, skipped, wildcard),
+		Detail: fmt.Sprintf("手工导入 %d 条资产（解析 %d / 新增 %d / 跳过 %d / 泛解析过滤 %d / 探测新增 %d / 不存活 %d）",
+			len(entries)+len(probeAssets), parsed, added, skipped, wildcard, len(probeAssets), probeDead),
 	})
 	writeJSON(w, 200, map[string]any{
 		"parsed": parsed, "imported": len(entries), "added": added,
 		"duplicate": len(entries) - added, "skipped": skipped, "wildcard": wildcard,
+		"dedup": existingDedup,
+		"probe_new": len(probeAssets), "probe_dead": probeDead,
 	})
+}
+
+// keysOf 取导入条目的资产键列表（与 store.GetAssetsByKeys 的键序一致）。
+func keysOf(entries []model.Asset) []model.AssetKey {
+	keys := make([]model.AssetKey, 0, len(entries))
+	for i := range entries {
+		keys = append(keys, entries[i].Key())
+	}
+	return keys
+}
+
+// importPortTail 从导入条目里找指定 IP 的端口尾巴（「1.2.3.4:8080」形态）。
+// hasPort=true 时 port 为该端口值。
+func importPortTail(entries []model.Asset, ip string) (raw string, port int, hasPort bool) {
+	for i := range entries {
+		a := &entries[i]
+		if a.IP != ip || a.Host == "" {
+			continue
+		}
+		host, p, _, n := collect.SplitHostPort(a.Host)
+		if p == "" {
+			continue
+		}
+		// 条目的 host 是 ip:port（IP 部分等于该 IP）才算端口尾巴。
+		if host == ip {
+			return a.Host, n, true
+		}
+	}
+	return "", 0, false
+}
+
+// importExpandIP IP 型条目：端口快扫 + HTTP 指纹，产出资产列表。
+// raw 带 :port 时直接验证该端口，否则做 TCP 快扫（TopPorts）；整体产物 Source=import。
+func importExpandIP(ctx context.Context, projID, root string, raws []string) ([]model.Asset, int) {
+	var out []model.Asset
+	dead := 0
+	for _, raw := range raws {
+		ip, p, _, n := collect.SplitHostPort(raw)
+		ports := []int{}
+		if p != "" {
+			ports = []int{n}
+		} else {
+			ports = collect.ProbeTCPPorts(ctx, ip)
+		}
+		if len(ports) == 0 {
+			dead++
+			continue
+		}
+		for _, port := range ports {
+			a := model.Asset{ProjectID: projID, Root: root, Host: ip, IP: ip, Port: port, Service: collect.ServiceName(port), Source: collect.SrcImport}
+			if collect.IsWebPort(port) {
+				if assets := collect.ProbeHTTPEndpoint(ctx, ip, ip, port, 5*time.Second); len(assets) > 0 {
+					a.Scheme, a.Title, a.Server, a.StatusCode = assets[0].Scheme, assets[0].Title, assets[0].Server, assets[0].StatusCode
+				}
+			}
+			out = append(out, a)
+		}
+	}
+	return out, dead
+}
+
+// toPtrAssets 值切片转指针切片（store.SetImportDict / ImportDomains 入参形态）。
+func toPtrAssets(in []model.Asset) []model.Asset {
+	out := make([]model.Asset, 0, len(in))
+	for i := range in {
+		out = append(out, in[i])
+	}
+	return out
+}
+
+// ---------- v6.5 项目字典管理 ----------
+
+// dictPayload 字典保存请求体（text 与 words 二选一，words 优先）。
+type dictPayload struct {
+	Text  string   `json:"text"`  // 整段文本（换行分隔，每行一个词条）
+	Words []string `json:"words"` // 词条数组
+}
+
+// splitDictWords 解析字典文本为词条（换行/逗号分隔，忽略空行与 # 注释行，去重保序）。
+func splitDictWords(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' || r == ',' }) {
+		w := strings.TrimSpace(f)
+		if w == "" || strings.HasPrefix(w, "#") || seen[w] {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+	}
+	return out
+}
+
+// handleGetImportDict GET /api/projects/{id}/dict
+func (s *Server) handleGetImportDict(w http.ResponseWriter, r *http.Request) {
+	words, err := s.Store.GetImportDict(pathID(r))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if words == nil {
+		words = []string{}
+	}
+	writeJSON(w, 200, map[string]any{"words": words})
+}
+
+// handlePutImportDict PUT /api/projects/{id}/dict
+func (s *Server) handlePutImportDict(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.Store.GetProject(pathID(r))
+	if writeStoreErr(w, err) {
+		return
+	}
+	var body dictPayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	words := body.Words
+	if len(words) == 0 && body.Text != "" {
+		words = splitDictWords(body.Text)
+	}
+	if err := s.Store.SetImportDict(proj.ID, words); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "words": len(words)})
 }
