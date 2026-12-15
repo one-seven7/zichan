@@ -186,6 +186,74 @@ func (s *Store) ListActiveAssets(projectID string) ([]*model.Asset, error) {
 	return out, rows.Err()
 }
 
+// ListImportAssets 返回项目内导入产生的资产（source 含 import；含已下线条目——
+// 只要用户导入过，该资产就一直参与重扫末段的存活验证）。
+func (s *Store) ListImportAssets(projectID string, limit int) ([]*model.Asset, error) {
+	if limit <= 0 {
+		limit = importsProbeLimit
+	}
+	rows, err := s.db.Query(`SELECT `+assetCols+` FROM assets WHERE project_id=? AND source LIKE '%import%' ORDER BY id LIMIT ?`, projectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.Asset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ExistsHosts 返回 projectID 下已存在的主机名集合（host 精确匹配，导入去重用）。
+// 域名条目按 host 去重而非精确键：扫描入库的域名行是「一行一 IP」展开形态，
+// 导入条目（IP 为空）与任何一行 host 相同即视为重复。
+func (s *Store) ExistsHosts(projectID string, hosts []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(hosts) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(hosts); start += batchChunkSize {
+		end := start + batchChunkSize
+		if end > len(hosts) {
+			end = len(hosts)
+		}
+		chunk := hosts[start:end]
+		conds := make([]string, 0, len(chunk))
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, projectID)
+		seen := map[string]bool{}
+		for _, h := range chunk {
+			if seen[h] {
+				continue
+			}
+			seen[h] = true
+			conds = append(conds, "host=?")
+			args = append(args, h)
+		}
+		rows, err := s.db.Query(`SELECT DISTINCT host FROM assets WHERE project_id=? AND (`+strings.Join(conds, " OR ")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[h] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // MarkAssetsRemoved 将本轮未命中的资产标记为移除（同时记下线变动，标红用）。
 func (s *Store) MarkAssetsRemoved(projectID string, keys []model.AssetKey) error {
 	if len(keys) == 0 {

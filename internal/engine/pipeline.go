@@ -192,7 +192,14 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (*ScanSummary,
 		p.Cfg.PortSpec = spec
 	}
 	opt.TopPorts = p.Cfg.PortList()
-	opt.Dictionary = collect.DictLines(p.DataDir)
+	// 域名字典：内置 + 数据目录自定义文件 + 导入字典（先内置后自定义，采集结果由引擎统一去重）。
+	var dictExtras [][]string
+	if p.DataDir != "" {
+		if ids, err := p.Store.GetImportDict(proj.ID); err == nil && len(ids) > 0 {
+			dictExtras = append(dictExtras, ids)
+		}
+	}
+	opt.Dictionary = collect.DictLines(p.DataDir, dictExtras...)
 	collect.HookSources(setting)
 	keys := map[string]string{
 		"fofa_email":        setting("fofa_email"), // 兼容遗留配置（非空时走旧版 email:key 认证）
@@ -269,6 +276,11 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (*ScanSummary,
 		out := p.scanTarget(ctx, proj, tgt, scanSources, opt, resolver, keys, prog)
 		toolCalls += len(enabled)
 		merge(out)
+	}
+	// v6.5 需求②末段：对本项目的导入资产（source 含 import）做存活验证 + 端口扫描，
+	// 产物并入本轮集合参与 diff（消除「导入资产每轮被误判下线」）。
+	if imported := p.ProbeImportAssets(ctx, proj, opt); len(imported) > 0 {
+		merge(imported)
 	}
 	all := make([]*model.Asset, 0, len(merged))
 	for _, v := range merged {

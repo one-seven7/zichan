@@ -118,6 +118,7 @@ const (
 	SrcShodan       = "shodan"
 	SrcURLScan      = "urlscan"
 	SrcNmap         = "nmap"
+	SrcImport       = "import" // v6.5 导入资产来源（手工导入 + 存活验证产物）
 )
 
 // AllSources 全部可选采集源（前端展示顺序）。
@@ -136,7 +137,7 @@ var SourceDescriptions = map[string]string{
 	SrcChinaz:      "站长之家子域查询（需在设置页配置 chinaz_key）",
 	SrcIntelX:      "Intelligence X 情报检索（需在设置页配置 intelx_key）",
 	SrcURLScan:     "urlscan.io 记录检索（匿名可用，可配 key 提交扫描）",
-	SrcDNSBrute:    "内置字典 DNS 子域名爆破（字典 1500+ 词条，可在数据目录放 dict_subdomains_custom.txt 追加自定义词条）",
+	SrcDNSBrute:    "内置字典 DNS 子域名爆破（先扫系统字典再扫自定义：数据目录 dict_subdomains_custom.txt + 各项目字典，导入资产的子域前缀自动进项目字典）",
 	SrcResolve:     "DNS 解析 + 泛解析过滤 + CDN 识别",
 	SrcPortScan:    "内置 TCP 端口扫描",
 	SrcNaabu:       "naabu 端口扫描（未安装时自动降级为内置扫描，可在设置页指定工具路径）",
