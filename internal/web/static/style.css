@@ -29,7 +29,8 @@ nav a {
   color: var(--muted); text-decoration: none; margin-left: 20px; padding: 6px 2px;
 }
 nav a.active, nav a:hover { color: var(--accent); border-bottom: 2px solid var(--accent); }
-main { padding: 24px; max-width: 1400px; margin: 0 auto; }
+/* 主内容区全宽铺满（不留两侧空白），宽屏下表格自然拉满 */
+main { padding: 24px; }
 h2 { margin-bottom: 16px; font-size: 20px; }
 h3 { margin: 16px 0 8px; font-size: 15px; color: var(--muted); }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 24px; }
@@ -119,6 +120,8 @@ form textarea { min-height: 80px; resize: vertical; }
 .kv > span:last-child { flex: 1; min-width: 0; word-break: break-all; }
 .modal table { font-size: 12.5px; }
 .modal td, .modal th { white-space: normal; overflow: visible; text-overflow: clip; }
+/* 长域名/端点等无空格长串在定宽列内强制折行，否则会横向溢出叠到相邻列（服务端点明细 端点/IP 重叠） */
+.modal td { word-break: break-all; }
 .toast {
   position: fixed; top: 70px; right: 24px; background: var(--bg3); border: 1px solid var(--accent);
   color: var(--text); padding: 10px 18px; border-radius: 8px; z-index: 200; box-shadow: 0 4px 16px rgba(0,0,0,.4);

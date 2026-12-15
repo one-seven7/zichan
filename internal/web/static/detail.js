@@ -117,11 +117,11 @@ async function renderDetail(id, q, root) {
       <td class="wrap" style="max-width:220px" title="${esc((a.titles || []).join(' | '))}">${titleClip(a.titles)}</td>
       <td class="clip" title="${esc(a.fingerprint || '')}">${esc((a.fingerprint || '').slice(0, 40)) || '-'}</td>
       <td>${tagsCell(a, true)}</td>
-      <td>${a.status_code || '-'}</td>
+      <td title="${a.status_code || '-'}">${a.status_code || '-'}</td>
       <td>${a.cdn ? '<span class="tag cdn">CDN</span>' : ''}</td>
-      <td class="muted">${esc(a.source) || '-'}</td>
-      <td class="muted">${fmtTime(a.first_seen_at)}</td>
-      <td class="muted">${fmtTime(a.last_seen_at)}</td>
+      <td class="muted" title="${esc(a.source) || '-'}">${esc(a.source) || '-'}</td>
+      <td class="muted" title="${fmtTimeSec(a.first_seen_at)}">${fmtTime(a.first_seen_at)}</td>
+      <td class="muted" title="${fmtTimeSec(a.last_seen_at)}">${fmtTime(a.last_seen_at)}</td>
       <td>${a.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
       <td>${changeTag(a.last_change_type)}</td>
     </tr>`).join('');
@@ -134,15 +134,15 @@ async function renderDetail(id, q, root) {
       <td class="wrap" style="max-width:220px" title="${esc(a.title)}">${titleClip([a.title])}</td>
       <td class="clip" title="${esc(a.fingerprint || '')}">${esc((a.fingerprint || '').slice(0, 40)) || '-'}</td>
       <td>${tagsCell(a, false)}</td>
-      <td>${a.status_code || '-'}</td>
+      <td title="${a.status_code || '-'}">${a.status_code || '-'}</td>
       <td>${a.cdn ? '<span class="tag cdn">CDN</span>' : ''}</td>
-      <td class="muted">${esc(a.source)}</td>
-      <td class="muted">${fmtTime(a.first_seen_at)}</td><td class="muted">${fmtTime(a.last_seen_at)}</td>
+      <td class="muted" title="${esc(a.source)}">${esc(a.source)}</td>
+      <td class="muted" title="${fmtTimeSec(a.first_seen_at)}">${fmtTime(a.first_seen_at)}</td><td class="muted" title="${fmtTimeSec(a.last_seen_at)}">${fmtTime(a.last_seen_at)}</td>
       <td>${a.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
       <td>${changeTag(a.last_change_type)}</td>
     </tr>`).join('');
   }
-  const head = '<tr><th class="col-host">域名/Host</th><th class="col-ip">IP</th><th class="col-port">端口</th><th style="width:6%">服务</th><th style="width:11%">标题</th><th style="width:9%">指纹</th><th style="width:8%">标签/备注</th><th style="width:4%">状态码</th><th style="width:4%">CDN</th><th style="width:7%">来源</th><th class="col-time">首次发现</th><th class="col-time">最后在线</th><th style="width:4%">状态</th><th style="width:4%">变动</th></tr>';
+  const head = '<tr><th class="col-host">域名/Host</th><th class="col-ip">IP</th><th class="col-port">端口</th><th style="width:6%">服务</th><th style="width:11%">标题</th><th style="width:9%">指纹</th><th style="width:8%" title="标签/备注">标签/备注</th><th style="width:4%" title="HTTP 状态码">状态码</th><th style="width:4%" title="CDN">CDN</th><th style="width:7%" title="首次发现来源">来源</th><th class="col-time" title="首次发现时间">首次发现</th><th class="col-time" title="最后在线时间">最后在线</th><th style="width:4%" title="在线状态">状态</th><th style="width:4%" title="最近变动">变动</th></tr>';
   app.innerHTML = `
   <div class="toolbar"><a class="btn small" href="#/projects">← 返回</a><h2 style="margin:0">${esc(p.name)}</h2>
     ${statusTag(p.status)}<span class="muted mono">${esc(p.targets_raw)}</span><span class="muted">${assets.total} 条${agg ? ` / 聚合 ${items.length} 行` : ''}</span>
@@ -292,9 +292,9 @@ function renderHostDetail(host, d) {
     <td class="mono">${esc(x.ip) || '-'}</td>
     <td>${esc(x.service) || '-'}</td>
     <td class="wrap" title="${esc(x.title || '')}">${esc(x.title || '-')}</td>
-    <td>${x.status_code || '-'}</td>
-    <td class="muted">${esc(x.source) || '-'}</td>
-    <td class="muted">${fmtTime(x.last_seen_at)}</td>
+    <td title="${x.status_code || '-'}">${x.status_code || '-'}</td>
+    <td class="muted" title="${esc(x.source) || '-'}">${esc(x.source) || '-'}</td>
+    <td class="muted" title="${fmtTimeSec(x.last_seen_at)}">${fmtTime(x.last_seen_at)}</td>
     <td>${x.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
   </tr>`).join('');
   const evLabel = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线', sensitive: '敏感信息' };

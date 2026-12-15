@@ -36,7 +36,7 @@ import (
 )
 
 // Version 当前程序版本（发版时同步修改，或构建时用 ldflags 覆盖）。
-var Version = "v6.4.0"
+var Version = "v6.4.1"
 
 // Repo 更新源 GitHub 仓库（owner/repo）。
 // TODO: 上传 GitHub 后改成真实仓库地址，更新功能才能生效。
