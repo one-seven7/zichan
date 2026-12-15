@@ -280,7 +280,7 @@ async function viewSettings() {
         <div id="toolsPanel" style="margin-top:22px;border-top:1px solid var(--border);padding-top:14px">
           <h3 style="margin-top:0">外部工具管理</h3>
           <p class="muted" style="margin:6px 0">在线下载 subfinder / naabu / httpx / OneForAll 并一键启用：
-            安装到 <code>data/tools/</code>，「启用」把安装路径写入上方工具配置，扫描时即按启用的工具执行。</p>
+            安装到 <code>data/tools/</code>，「启用」把安装路径写入上方工具配置，扫描时即按启用的工具执行。下载按当前平台自动选择（Windows exe / Linux 二进制）。</p>
           <div id="toolsList" class="muted">加载中…</div>
         </div>
       </div>
@@ -292,7 +292,7 @@ async function viewSettings() {
     </form>
     <div class="spane" data-pane="update" hidden id="updatePanel">
       <h3 style="margin-top:0">版本更新</h3>
-      <p class="muted" style="margin:6px 0">从 GitHub Release 在线更新程序：检查新版本 → 后台下载（直连失败自动切镜像）→ 自动热替换本程序。更新完成后需手动重启生效，旧版本自动备份为 <code>zichan.exe.old</code>。更新包命名约定 <code>zichan_版本_windows_amd64.zip</code>。</p>
+      <p class="muted" style="margin:6px 0">从 GitHub Release 在线更新程序：检查新版本 → 后台下载（直连失败自动切镜像）→ 自动热替换本程序。更新完成后需手动重启生效（容器场景重启容器），旧版本自动备份为 <code>zichan(.exe).old</code>。更新包按当前平台选择：<code>zichan_版本_&lt;GOOS&gt;_&lt;GOARCH&gt;.zip</code>（如 windows_amd64 / linux_amd64）。</p>
       <div id="updateBox" class="muted">加载中…</div>
     </div>
     <div class="spane" data-pane="account" hidden id="passPanel">
@@ -372,9 +372,10 @@ async function renderTools() {
     return;
   }
   const rows = (d.items || []).map((t) => {
-    const st = t.installed ? '<span style="color:var(--green)">已安装</span>' : '<span class="muted">未安装</span>';
+    const st = t.installed ? '<span style="color:var(--green)">已安装</span>'
+      : (t.in_path ? '<span style="color:var(--green)">已随环境安装</span>' : '<span class="muted">未安装</span>');
     const en = t.enabled ? '<span style="color:var(--green)">已启用</span>'
-      : (t.installed ? '<span style="color:#e6a23c">待启用</span>' : '');
+      : ((t.installed || t.in_path) ? '<span style="color:#e6a23c">待启用</span>' : '');
     let job = '';
     if (t.job) {
       if (t.job.state === 'running') job = `<span class="job-st muted">⬇ ${esc(t.job.message || '下载中…')}</span>`;
@@ -384,12 +385,15 @@ async function renderTools() {
     const note = t.note ? `<div class="muted" style="font-size:12px">${esc(t.note)}</div>` : '';
     const path = t.inst_path ? `<div class="muted mono" style="font-size:12px" title="${esc(t.inst_path)}">${esc(t.inst_path)}</div>` : '';
     const val = t.value ? `<div class="muted" style="font-size:12px">当前配置: ${esc(t.value)}</div>` : '';
+    const det = t.detect_path ? `<div class="muted mono" style="font-size:12px" title="${esc(t.detect_path)}">检测: ${esc(t.detect_path)}${t.detect_ver ? ' · ' + esc(t.detect_ver) : ''}</div>`
+      : (t.installed ? '' : '<div class="muted" style="font-size:12px">检测: PATH 未命中（点「检测」复核）</div>');
     const running = t.job && t.job.state === 'running';
     const dl = `<button type="button" class="btn small" onclick="downloadTool('${esc(t.name)}')" ${running ? 'disabled' : ''}>下载安装</button>`;
-    const enb = `<button type="button" class="btn small" onclick="enableTool('${esc(t.name)}')" ${t.installed ? '' : 'disabled'}>启用</button>`;
+    const enb = `<button type="button" class="btn small" onclick="enableTool('${esc(t.name)}')" ${(t.installed || t.in_path) ? '' : 'disabled'}>启用</button>`;
+    const detBtn = `<button type="button" class="btn small" id="detect-${esc(t.name)}" onclick="detectTool('${esc(t.name)}')">检测</button>`;
     return `<div style="padding:8px 0;border-bottom:1px dashed var(--border)">
       <b>${esc(t.label)}</b> ${st} ${en} ${job}
-      <div style="margin-top:6px">${dl} ${enb}</div>${note}${path}${val}
+      <div style="margin-top:6px">${dl} ${enb} ${detBtn}</div>${note}${path}${det}${val}
     </div>`;
   }).join('');
   box.innerHTML = rows || '<div class="empty">暂无可用工具</div>';
@@ -399,6 +403,21 @@ async function renderTools() {
       const still = await refreshToolsStatus();
       if (!still) { clearInterval(toolsTimer); toolsTimer = null; renderTools(); }
     }, 1500);
+  }
+}
+
+/* detectTool 手动检测单个工具的真实可用性（PATH + 身份校验），结果就地刷新。 */
+async function detectTool(name) {
+  const btn = $('#detect-' + name);
+  if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
+  try {
+    const r = await api(`/api/tools/detect/${name}`, { method: 'POST' });
+    if (r.found) toast(`${name} 检测通过${r.version ? '（' + r.version + '）' : ''}${r.path ? ': ' + r.path : ''}`);
+    else toast(`${name} 未检测到可用安装${r.message ? '：' + r.message : ''}`, true);
+    renderTools();
+  } catch (e) {
+    toast('检测失败: ' + e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = '检测'; }
   }
 }
 
@@ -432,7 +451,7 @@ async function downloadTool(name) {
   } catch (e) { toast(e.message, true); }
 }
 
-/* enableTool 一键启用：把安装产物写入工具配置（Python 工具自动生成 python 命令）。 */
+/* enableTool 一键启用：把安装产物写入工具配置（Python 工具自动生成 python/python3 命令，按平台选择启动器）。 */
 async function enableTool(name) {
   try {
     const r = await api(`/api/tools/enable/${name}`, { method: 'POST' });

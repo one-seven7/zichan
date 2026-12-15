@@ -5,8 +5,11 @@
 // 下载过程带停滞 + 总预算两级看门狗，避免半死连接卡死任务。
 //
 // TODO(发布前必改)：下方 Repo 常量改为你的 GitHub 仓库（owner/repo）。
-// Release 资产命名约定：zichan_<版本>_windows_amd64.zip（如 zichan_v5.5.0_windows_amd64.zip），
-// 也兼容不带版本的 zichan_windows_amd64.zip。构建时可用
+// Release 资产命名约定：zichan_<版本>_<GOOS>_<GOARCH>.zip（如 Windows 为
+// zichan_6.4.0_windows_amd64.zip、Linux 容器为 zichan_6.4.0_linux_amd64.zip），
+// 版本段不带 v 前缀——releases/latest 302 兜底路径按 tag 去 v 拼名，带 v 会 404。
+// 程序按自身运行平台（runtime.GOOS/GOARCH）选择匹配的更新包，避免跨平台误换二进制。
+// 构建时可用
 // -ldflags "-X zichan/internal/update.Version=vX.Y.Z" 覆盖默认版本号。
 package update
 
@@ -21,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,7 +36,7 @@ import (
 )
 
 // Version 当前程序版本（发版时同步修改，或构建时用 ldflags 覆盖）。
-var Version = "v5.5.0"
+var Version = "v6.4.0"
 
 // Repo 更新源 GitHub 仓库（owner/repo）。
 // TODO: 上传 GitHub 后改成真实仓库地址，更新功能才能生效。
@@ -44,8 +48,24 @@ var mirrorPrefixes = []string{
 	"https://gh-proxy.com/",
 }
 
-// assetNameRe Release 资产命名约定（带版本命名，projectdiscovery 式）。
-var assetNameRe = regexp.MustCompile(`(?i)^zichan_.+_windows_amd64\.zip$`)
+// goPlatform 当前运行平台的资产平台段（GOOS_GOARCH，如 windows_amd64 / linux_amd64）。
+// 更新包按平台分发：程序只挑选与自身平台一致的包，避免在 Linux 容器里把 Windows exe
+// 热替换进来导致更新后无法启动。
+var goPlatform = runtime.GOOS + "_" + runtime.GOARCH
+
+// assetSuffix 当前平台的更新包后缀（zichan_<版本><assetSuffix>.zip）。
+var assetSuffix = "_" + goPlatform + ".zip"
+
+// assetNameRe Release 资产命名约定（带版本命名，按当前平台匹配）。
+var assetNameRe = regexp.MustCompile(`(?i)^zichan_.+_` + regexp.QuoteMeta(goPlatform) + `\.zip$`)
+
+// exeExt 当前平台可执行文件扩展名（Windows .exe / 类 Unix 空）。
+var exeExt = func() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}()
 
 // Release 最新版本信息。
 type Release struct {
@@ -128,7 +148,9 @@ func latestViaAPI() (*Release, error) {
 		if a.BrowserDownloadURL == "" {
 			continue
 		}
-		if assetNameRe.MatchString(a.Name) || strings.EqualFold(a.Name, "zichan_windows_amd64.zip") {
+		// 匹配当前平台带版本名；再兜底历史无版本命名（仅 Windows 老资产，向后兼容）。
+		if assetNameRe.MatchString(a.Name) ||
+			(runtime.GOOS == "windows" && strings.EqualFold(a.Name, "zichan_windows_amd64.zip")) {
 			out.AssetURL = a.BrowserDownloadURL
 			break
 		}
@@ -137,7 +159,7 @@ func latestViaAPI() (*Release, error) {
 }
 
 // latestViaRedirect 通过 releases/latest 的 302 重定向解析最新 tag，
-// 按命名约定拼出 zichan_<版本>_windows_amd64.zip 资产地址。
+// 按命名约定拼出 zichan_<版本>_<GOOS>_<GOARCH>.zip 资产地址。
 func latestViaRedirect() (*Release, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -170,7 +192,7 @@ func latestViaRedirect() (*Release, error) {
 	ver := strings.TrimPrefix(tag, "v")
 	return &Release{
 		Tag:      tag,
-		AssetURL: "https://github.com/" + Repo + "/releases/download/" + tag + "/zichan_" + ver + "_windows_amd64.zip",
+		AssetURL: "https://github.com/" + Repo + "/releases/download/" + tag + "/zichan_" + ver + assetSuffix,
 	}, nil
 }
 
@@ -280,7 +302,7 @@ func (m *Manager) run() {
 		return
 	}
 	if rel.AssetURL == "" {
-		fail("Release %s 未找到 zichan_*_windows_amd64.zip 更新包（资产命名约定见 internal/update 包注释）", rel.Tag)
+		fail("Release %s 未找到 zichan_*_%s.zip 更新包（资产命名约定见 internal/update 包注释）", rel.Tag, goPlatform)
 		return
 	}
 	if compareVersions(Version, rel.Tag) >= 0 {
@@ -426,15 +448,24 @@ func (m *Manager) fetchAsset(u string) ([]byte, error) {
 	return buf, nil
 }
 
-// install 解出更新包中的新版 exe 并热替换当前可执行文件：
-// 旧文件改名 <exe>.old 备份（Windows 允许改名运行中的程序、不允许删除），
+// install 解出更新包中的新版本体并热替换当前可执行文件（按平台匹配 zip 内文件：
+// Windows 找与当前程序同名的 .exe 或包内唯一 .exe；类 Unix 找 zichan 二进制或
+// zip 内唯一可执行文件）。旧文件改名 <exe>.old 备份（Windows 允许改名运行中的
+// 程序、不允许删除；类 Unix 可直接覆盖运行中的程序，同样走 .old 备份保持一致），
 // 新文件先写 <exe>.new 再改名就位；就位失败自动回滚，保证程序仍可启动。
+// 更新后与 Windows 一致：需重启程序（容器场景为重启容器）生效。
 func (m *Manager) install(data []byte) error {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return fmt.Errorf("更新包不是合法 zip: %w", err)
 	}
 	exeName := filepath.Base(m.exePath)
+	binaryType := func(name string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(filepath.Ext(name), ".exe")
+		}
+		return !strings.HasSuffix(strings.ToLower(name), ".zip") // Linux 包内无扩展名二进制
+	}
 	var picked *zip.File
 	for _, f := range zr.File {
 		if !f.FileInfo().IsDir() && strings.EqualFold(filepath.Base(f.Name), exeName) {
@@ -443,19 +474,19 @@ func (m *Manager) install(data []byte) error {
 		}
 	}
 	if picked == nil {
-		// 兜底：包内只有一个 .exe 时直接采用（发行包改名也能用）。
+		// 兜底：包内只有一个可执行文件时直接采用（发行包改名也能用）。
 		for _, f := range zr.File {
-			if f.FileInfo().IsDir() || !strings.EqualFold(filepath.Ext(f.Name), ".exe") {
+			if f.FileInfo().IsDir() || !binaryType(f.Name) {
 				continue
 			}
 			if picked != nil {
-				return errors.New("更新包内有多个 exe 且无一与当前程序同名，无法确定目标")
+				return errors.New("更新包内有多个可执行文件且无一与当前程序同名，无法确定目标")
 			}
 			picked = f
 		}
 	}
 	if picked == nil {
-		return errors.New("更新包内未找到 exe 文件")
+		return errors.New("更新包内未找到可执行文件")
 	}
 	newPath := m.exePath + ".new"
 	if err := copyZipEntry(picked, newPath); err != nil {
@@ -470,6 +501,12 @@ func (m *Manager) install(data []byte) error {
 	if err := os.Rename(newPath, m.exePath); err != nil {
 		_ = os.Rename(oldPath, m.exePath) // 回滚
 		return fmt.Errorf("新程序就位失败: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		// 类 Unix：重命名不继承执行位，确保新程序可直接启动。
+		if fi, e := os.Stat(m.exePath); e == nil {
+			_ = os.Chmod(m.exePath, fi.Mode()|0o111)
+		}
 	}
 	return nil
 }

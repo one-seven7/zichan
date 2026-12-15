@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,11 @@ func (n *NaabuCollector) scanOne(ctx context.Context, path, ip string, opt Optio
 	defer cancel()
 	portArg := portListArg(opt.TopPorts)
 	args := []string{"-host", ip, "-p", portArg, "-json", "-silent"}
+	// 容器（Linux 无 root 时）默认 SYN 扫描会因权限失败，-sct 显式退回 TCP 连接扫描；
+	// root / NET_RAW 环境下该参数同样有效，仅扫描方式不同，Windows 忽略此参数不报错。
+	if runtime.GOOS != "windows" {
+		args = append(args, "-sct")
+	}
 	cmd := exec.CommandContext(cctx, path, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

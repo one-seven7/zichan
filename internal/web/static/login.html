@@ -24,9 +24,23 @@
       <div id="msg" class="login-msg"></div>
     </form>
     <div class="login-tip">首次启动的随机密码打印在程序控制台；忘记密码可删除数据库 settings 表 auth_pass 键后重启重新生成。</div>
+    <div id="firstpw" class="login-msg" style="display:none;color:var(--green,#2e7d32)"></div>
   </div>
 </div>
 <script>
+/* 首次启动密码的网页透出：后端 auth_pending_pass 存在时展示（读取即删除，一次性）。
+   控制台横幅仍是主通道；容器部署下日志易被忽略/乱码，此为兜底。 */
+(async () => {
+  try {
+    const res = await fetch('/api/auth/first-password');
+    const d = await res.json().catch(() => null);
+    if (d && d.ok && d.password) {
+      const el = document.querySelector('#firstpw');
+      el.textContent = '首次启动已自动生成管理密码：' + d.password + '（请立即记录，本提示仅显示一次）';
+      el.style.display = 'block';
+    }
+  } catch {}
+})();
 async function doLogin(ev) {
   ev.preventDefault();
   const f = ev.target, msg = document.querySelector('#msg');
