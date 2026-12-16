@@ -132,9 +132,12 @@ func (s *Store) WorkStats(days int) ([]*model.WorkStat, error) {
 }
 
 // Dashboard 汇总仪表盘数据。
+// 统计口径统一为「域名」：ActiveAssets/ActiveHosts 为在线去重域名数（不含纯端口/IP 行），
+// TodayEvents 为当日变动事件条数，TopHosts 按根域统计去重域名数。
 type Dashboard struct {
 	Projects      int              `json:"projects"`
-	ActiveAssets  int              `json:"active_assets"`
+	ActiveAssets  int              `json:"active_assets"` // 在线资产（口径：去重域名数，兼容旧字段名）
+	ActiveHosts   int              `json:"active_hosts"`  // 在线域名数（与 active_assets 同值，语义明确的新字段）
 	TodayEvents   int              `json:"today_events"`
 	TodayScans    int              `json:"today_scans"`
 	TopHosts      []HostCount         `json:"top_hosts"`
@@ -156,13 +159,15 @@ func (s *Store) GetDashboard() (*Dashboard, error) {
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&d.Projects); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets WHERE removed_at IS NULL`).Scan(&d.ActiveAssets); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(DISTINCT host) FROM assets WHERE removed_at IS NULL AND root<>'' AND host<>''`).Scan(&d.ActiveAssets); err != nil {
 		return nil, err
 	}
+	// 仪表盘口径统一为「域名数」：在线资产 = 在线去重域名数，Top 目标 = 根域下去重域名数。
+	d.ActiveHosts = d.ActiveAssets
 	today := time.Now().Format("2006-01-02")
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM asset_events WHERE created_at LIKE ?`, today+"%").Scan(&d.TodayEvents)
 	_ = s.db.QueryRow(`SELECT IFNULL(SUM(scans),0) FROM work_stats WHERE date=?`, today).Scan(&d.TodayScans)
-	rows, err := s.db.Query(`SELECT root, COUNT(*) c FROM assets WHERE removed_at IS NULL AND root<>'' GROUP BY root ORDER BY c DESC LIMIT 10`)
+	rows, err := s.db.Query(`SELECT root, COUNT(DISTINCT host) c FROM assets WHERE removed_at IS NULL AND root<>'' AND host<>'' GROUP BY root ORDER BY c DESC LIMIT 10`)
 	if err != nil {
 		return nil, err
 	}

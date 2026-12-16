@@ -8,7 +8,7 @@ let progressTimer = null;
    点「← 返回」时 hash 没有变化、不触发 hashchange，返回按钮毫无反应。
    现在进入详情即写 hash（同页直达/刷新则直接渲染），返回按钮与浏览器后退都能回到列表。 */
 async function viewProjectDetail(id) {
-  detail = { id, showRemoved: false, view: 'agg', tag: '' };
+  detail = { id, showRemoved: false, view: 'agg', tag: '', name: '' };
   const target = '#/project/' + id;
   if (location.hash === target) {
     await renderDetail(id, '', '');
@@ -79,6 +79,7 @@ async function renderDetail(id, q, root) {
     api(`/api/projects/${id}/assets?` + params.toString()),
     api(`/api/projects/${id}/runs?limit=20`),
   ]);
+  detail.name = p.name || ''; // 缓存项目名（删除确认弹窗展示用）
   // 扫描进行中：启动进度轮询（3s），结束自动刷新；未在扫描则停止轮询。
   clearInterval(progressTimer);
   progressTimer = null;
@@ -176,15 +177,58 @@ async function renderDetail(id, q, root) {
   <div id="modal"></div>`;
 }
 /* hostLink 域名单元格：名称可点击（弹窗查看该域名全部明细与变动历史），
-   有 scheme 时附「↗」站点直达链接；截断时的完整名称由 td 的 title 悬停显示。
-   名称带 host-name 类（外层 .host-line flex 中自行收缩截断），↗ 带 host-act 类（固定不被截断）。 */
+   有 scheme 时附「↗」站点直达链接，末尾附「🗑️」手动删除入口（不属于本项目的域名可移除，
+   删除会连带清理该域名的变动事件并写 manual 事件留痕）；
+   截断时的完整名称由 td 的 title 悬停显示。
+   名称带 host-name 类（外层 .host-line flex 中自行收缩截断），↗/🗑️ 带 host-act 类（固定不被截断）。 */
 function hostLink(a) {
   const name = a.host || a.ip || '-';
   const key = a.host || a.ip || '';
   const site = a.scheme && a.host
     ? ` <a class="link host-act" title="打开站点" href="${a.scheme}://${esc(a.host)}${a.port ? ':' + a.port : ''}" target="_blank">↗</a>`
     : '';
-  return `<a class="link host-name" title="点击查看 ${esc(name)} 的全部明细" onclick="showHostDetail('${esc(detail.id)}','${esc(key)}')">${esc(name)}</a>${site}`;
+  const del = ` <a class="link host-act" title="删除该资产（连同其变动事件）" onclick="showDeleteConfirm('${esc(key)}')">🗑️</a>`;
+  return `<a class="link host-name" title="点击查看 ${esc(name)} 的全部明细" onclick="showHostDetail('${esc(detail.id)}','${esc(key)}')">${esc(name)}</a>${site}${del}`;
+}
+
+/* showDeleteConfirm 手动删除二次确认弹窗（复用标签编辑的 modal 形态）。
+   可选填删除原因，随 manual 事件落库留痕。 */
+function showDeleteConfirm(host) {
+  const pid = detail.id;
+  const pname = detail.name || '';
+  $('#modal').innerHTML = `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:480px">
+      <h3>删除资产</h3>
+      <div class="muted" style="margin-bottom:10px">将删除项目「${esc(pname)}」中的 <b class="mono">${esc(host)}</b> 及其全部记录与变动事件，该操作不可恢复。</div>
+      <form onsubmit="return submitDeleteAsset(event,'${esc(host)}')">
+        <div class="field"><label>删除原因（可选，记录到变动事件）</label>
+          <input name="reason" placeholder="如：不属于本项目 / 误报"></div>
+        <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>
+          <button type="submit" class="btn" id="del-submit" style="background:var(--red);border-color:var(--red)">确认删除</button></div>
+      </form>
+    </div>
+  </div>`;
+}
+
+/* submitDeleteAsset 提交手动删除并刷新列表。 */
+async function submitDeleteAsset(ev, host) {
+  ev.preventDefault();
+  const btn = $('#del-submit');
+  if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
+  try {
+    const r = await api(`/api/projects/${detail.id}/assets/delete`, {
+      method: 'POST',
+      body: JSON.stringify({ host, reason: ev.target.reason.value.trim() }),
+    });
+    toast(`已删除 ${host}（资产 ${r.deleted_assets} 条、事件 ${r.deleted_events} 条）`);
+    closeModal();
+    reloadDetail(detail.id);
+  } catch (e) {
+    toast(e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = '确认删除'; }
+  }
+  return false;
 }
 
 function reloadDetail(id) {
@@ -298,7 +342,7 @@ function renderHostDetail(host, d) {
     <td class="muted" title="${fmtTimeSec(x.last_seen_at)}">${fmtTime(x.last_seen_at)}</td>
     <td>${x.removed_at ? '<span class="tag removed">已下线</span>' : '<span class="tag idle">在线</span>'}</td>
   </tr>`).join('');
-  const evLabel = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线', sensitive: '敏感信息' };
+  const evLabel = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线', sensitive: '敏感信息', manual: '手动删除' };
   const evRows = evs.map((e) => `<tr>
     <td class="muted">${fmtTimeSec(e.created_at)}</td>
     <td>${evLabel[e.type] ? `<span class="tag ${esc(e.type)}">${evLabel[e.type]}</span>` : esc(e.type)}</td>
