@@ -80,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/projects/{id}/assets/{aid}", s.handleUpdateAssetTags)
 	mux.HandleFunc("GET /api/projects/{id}/assets/tags", s.handleListAssetTags)
 	mux.HandleFunc("GET /api/projects/{id}/assets/host/{host}", s.handleHostDetail)
+	mux.HandleFunc("POST /api/projects/{id}/assets/delete", s.handleDeleteAsset)
 	mux.HandleFunc("GET /api/diff", s.handleMultiDiff)
 	mux.HandleFunc("GET /api/projects/{id}/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/projects/{id}/export", s.handleExport)

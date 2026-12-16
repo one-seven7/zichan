@@ -92,7 +92,7 @@ async function viewDashboard() {
   <h2>仪表盘</h2>
   <div class="cards">
     <div class="card"><div class="num">${d.projects}</div><div class="label">项目数</div></div>
-    <div class="card"><div class="num">${d.active_assets}</div><div class="label">在线资产</div></div>
+    <div class="card"><div class="num">${d.active_hosts ?? d.active_assets}</div><div class="label">在线资产（域名）</div></div>
     <div class="card"><div class="num">${d.today_events}</div><div class="label">今日变动</div></div>
     <div class="card"><div class="num">${d.today_scans}</div><div class="label">今日扫描</div></div>
   </div>
@@ -107,8 +107,8 @@ async function viewDashboard() {
         </div>`).join('')}
       </div>
     </div>
-    <div class="panel"><h3>资产 Top 目标</h3>
-      ${d.top_hosts.length ? `<table><tr><th>目标</th><th>资产数</th></tr>
+    <div class="panel"><h3>资产 Top 目标（域名数）</h3>
+      ${d.top_hosts.length ? `<table><tr><th>目标</th><th>域名数</th></tr>
         ${d.top_hosts.map((h) => `<tr><td class="mono">${esc(h.root)}</td><td>${h.count}</td></tr>`).join('')}</table>`
         : '<div class="empty">暂无数据</div>'}
     </div>
@@ -117,15 +117,15 @@ async function viewDashboard() {
 }
 
 function eventTag(t) {
-  const map = { first_seen: ['新增', 'first_seen'], back: ['上线', 'back'], changed: ['变更', 'changed'], removed: ['下线', 'removed'], sensitive: ['敏感信息', 'sensitive'] };
+  const map = { first_seen: ['新增', 'first_seen'], back: ['上线', 'back'], changed: ['变更', 'changed'], removed: ['下线', 'removed'], sensitive: ['敏感信息', 'sensitive'], manual: ['手动删除', 'manual'] };
   const it = map[t];
   return it ? `<span class="tag ${it[1]}">${it[0]}</span>` : `<span class="tag">${esc(t)}</span>`;
 }
 
-/* groupTypes 事件类型标签组合：组内各类型各显一个标签（新增/下线/变更/上线） */
+/* groupTypes 事件类型标签组合：组内各类型各显一个标签（新增/下线/变更/上线/手动删除） */
 function groupTypes(types) {
-  const order = ['first_seen', 'back', 'changed', 'removed'];
-  const label = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线' };
+  const order = ['first_seen', 'back', 'changed', 'removed', 'manual'];
+  const label = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线', manual: '手动删除' };
   return order.filter((t) => types && types.includes(t))
     .map((t) => `<span class="tag ${t}">${label[t]}</span>`).join(' ')
     || '<span class="muted">-</span>';
@@ -180,8 +180,8 @@ async function viewEvents(type) {
   const [data, projects] = await Promise.all([api('/api/events?' + params.toString()), api('/api/projects')]);
   const names = {};
   for (const p of projects) names[p.id] = p.name;
-  const opts = ['', 'first_seen', 'removed', 'changed', 'back', 'sensitive'];
-  const typeLabel = { first_seen: '新增', removed: '下线', changed: '变更', back: '上线', sensitive: '敏感信息' };
+  const opts = ['', 'first_seen', 'removed', 'changed', 'back', 'sensitive', 'manual'];
+  const typeLabel = { first_seen: '新增', removed: '下线', changed: '变更', back: '上线', sensitive: '敏感信息', manual: '手动删除' };
   const table = agg ? eventGroupsTable(data.items, names) : eventsTableFlat(data.items, names);
   app.innerHTML = `<h2>变动事件</h2>
   <div class="toolbar">
