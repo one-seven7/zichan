@@ -3,6 +3,9 @@ const SOURCES = [
   { id: 'subfinder', label: 'subfinder 子域名' },
   { id: 'crtsh', label: 'crt.sh 证书' },
   { id: 'certspotter', label: 'Certspotter 证书' },
+  { id: 'securitytrails', label: 'SecurityTrails 历史' },
+  { id: 'github', label: 'GitHub 代码搜索' },
+  { id: 'virustotal', label: 'VirusTotal 历史' },
   { id: 'chinaz', label: '站长之家子域' },
   { id: 'intelx', label: 'IntelX 情报' },
   { id: 'urlscan', label: 'urlscan.io' },
@@ -74,6 +77,7 @@ window.addEventListener('hashchange', render);
    progressTimer 扫描进度轮询句柄收口到本文件（原先只有 renderDetail 入口清理，
    离开详情页后轮询泄漏，扫描结束时回调把用户所在页面劫持回旧详情页）。 */
 let renderSeq = 0;
+let dashboardTimer = null; // v6.12.0 仪表盘自动刷新句柄
 let progressTimer = null;
 
 function render() {
@@ -94,7 +98,16 @@ function render() {
   let view;
   if (name === 'project' && arg) view = () => viewProjectDetail(arg);
   else view = routes[name] || viewDashboard;
-  Promise.resolve(view()).catch((e) => { app.innerHTML = `<div class="empty">加载失败: ${esc(e.message)}</div>`; });
+  clearInterval(dashboardTimer);
+  dashboardTimer = null;
+  Promise.resolve(view()).then(() => {
+    // v6.12.0：仍在仪表盘路由时 30s 自动刷新统计
+    if (name === 'dashboard' || (location.hash.replace('#/', '') || 'dashboard').split('?')[0] === 'dashboard') {
+      dashboardTimer = setInterval(() => {
+        if ((location.hash.replace('#/', '') || 'dashboard').split('?')[0] === 'dashboard') render();
+      }, 30000);
+    }
+  }).catch((e) => { app.innerHTML = `<div class="empty">加载失败: ${esc(e.message)}</div>`; });
 }
 
 /* ---------- data-act 事件委托（v6.6.1 XSS 修复核心） ----------
@@ -108,6 +121,7 @@ const actions = {
   'del-confirm': (el) => showDeleteConfirm(el.dataset.argHost),
   'export-menu': (el) => exportMenu(el.dataset.id, el.dataset.argName),
   'delete-project': (el) => deleteProject(el.dataset.id, el.dataset.argName),
+  'icon-filter': (el) => { if (typeof detail !== 'undefined' && detail.id) { detail.iconHash = el.dataset.argName; detail.page = 1; closeModal(); reloadDetail(detail.id); toast('已按图标 hash 过滤资产列表'); } },
 };
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
@@ -115,6 +129,15 @@ document.addEventListener('click', (e) => {
   e.preventDefault();
   actions[el.dataset.act](el);
 });
+
+/* scanAll 一键触发全部待扫描项目（走并发闸门排队，v6.9.0）。 */
+async function scanAll() {
+  if (!confirm('确定扫描全部待扫描（idle）项目？多个项目将按并发上限排队执行。')) return;
+  try {
+    const r = await api('/api/scan-all', { method: 'POST', body: '{}' });
+    toast(`已触发 ${r.started} 个项目的扫描（按并发上限排队执行）`);
+  } catch (e) { toast(e.message, true); }
+}
 
 /* ---------- 仪表盘 ---------- */
 async function viewDashboard() {
@@ -124,6 +147,8 @@ async function viewDashboard() {
   const maxScans = Math.max(1, ...d.work_stats.map((w) => w.scans));
   app.innerHTML = `
   <h2>仪表盘</h2>
+  <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+    <button class="btn small primary" onclick="scanAll()">🚀 扫描全部项目</button></div>
   <div class="cards">
     <div class="card"><div class="num">${d.projects}</div><div class="label">项目数</div></div>
     <div class="card"><div class="num">${d.active_hosts ?? d.active_assets}</div><div class="label">在线资产（域名）</div></div>
@@ -151,15 +176,15 @@ async function viewDashboard() {
 }
 
 function eventTag(t) {
-  const map = { first_seen: ['新增', 'first_seen'], back: ['上线', 'back'], changed: ['变更', 'changed'], removed: ['下线', 'removed'], sensitive: ['敏感信息', 'sensitive'], manual: ['手动删除', 'manual'] };
+  const map = { first_seen: ['新增', 'first_seen'], back: ['上线', 'back'], changed: ['变更', 'changed'], removed: ['下线', 'removed'], sensitive: ['敏感信息', 'sensitive'], exposure: ['暴露面', 'exposure'], tls_expiry: ['证书临期', 'exposure'], domain_expiry: ['域名临期', 'exposure'], content_changed: ['内容变化', 'changed'], manual: ['手动删除', 'manual'] };
   const it = map[t];
   return it ? `<span class="tag ${it[1]}">${it[0]}</span>` : `<span class="tag">${esc(t)}</span>`;
 }
 
-/* groupTypes 事件类型标签组合：组内各类型各显一个标签（新增/下线/变更/上线/手动删除） */
+/* groupTypes 事件类型标签组合（v6.9.0 加 证书/域名临期） */
 function groupTypes(types) {
-  const order = ['first_seen', 'back', 'changed', 'removed', 'manual'];
-  const label = { first_seen: '新增', back: '上线', changed: '变更', removed: '下线', manual: '手动删除' };
+  const order = ['exposure', 'tls_expiry', 'domain_expiry', 'content_changed', 'first_seen', 'back', 'changed', 'removed', 'manual'];
+  const label = { exposure: '暴露面', tls_expiry: '证书临期', domain_expiry: '域名临期', content_changed: '内容变化', first_seen: '新增', back: '上线', changed: '变更', removed: '下线', manual: '手动删除' };
   return order.filter((t) => types && types.includes(t))
     .map((t) => `<span class="tag ${t}">${label[t]}</span>`).join(' ')
     || '<span class="muted">-</span>';
@@ -216,8 +241,8 @@ async function viewEvents(type) {
   if (seq !== renderSeq) return; // v6.6.1：快速切换筛选时旧响应不覆盖新筛选结果
   const names = {};
   for (const p of projects) names[p.id] = p.name;
-  const opts = ['', 'first_seen', 'removed', 'changed', 'back', 'sensitive', 'manual'];
-  const typeLabel = { first_seen: '新增', removed: '下线', changed: '变更', back: '上线', sensitive: '敏感信息', manual: '手动删除' };
+  const opts = ['', 'exposure', 'tls_expiry', 'domain_expiry', 'content_changed', 'first_seen', 'removed', 'changed', 'back', 'sensitive', 'manual'];
+  const typeLabel = { exposure: '暴露面', tls_expiry: '证书临期', domain_expiry: '域名临期', content_changed: '内容变化', first_seen: '新增', removed: '下线', changed: '变更', back: '上线', sensitive: '敏感信息', manual: '手动删除' };
   const table = agg ? eventGroupsTable(data.items, names) : eventsTableFlat(data.items, names);
   app.innerHTML = `<h2>变动事件</h2>
   <div class="toolbar">
@@ -229,8 +254,20 @@ async function viewEvents(type) {
       ${opts.map((t) => `<option value="${t}" ${t === type ? 'selected' : ''}>${t === '' ? '全部类型' : (typeLabel[t] || t)}</option>`).join('')}
     </select>
     <button class="btn small" onclick="toggleEventsView()">${agg ? '切到明细' : '切到域名聚合'}</button>
+    <button class="btn small" onclick="exportEvents()">导出事件</button>
     <span class="muted">${agg ? `${data.total} 个域名 / ${data.group_count || 0} 条变动` : `${data.total} 条`}</span></div>
   <div class="panel" style="padding:0">${table}</div>`;
+}
+
+/* exportEvents 导出事件流（确定=Excel，取消=JSON，沿用当前筛选）。 */
+function exportEvents() {
+  const p = eventsFilter.project ? ("project_id=" + eventsFilter.project + "&") : "";
+  const tp = eventsFilter.type ? ("type=" + eventsFilter.type + "&") : "";
+  if (confirm("确定 → 导出 Excel；取消 → 导出 JSON（均沿用当前筛选）")) {
+    window.open("/api/events/export?" + p + tp, "_blank");
+  } else {
+    window.open("/api/events/export?" + p + tp + "format=json", "_blank");
+  }
 }
 
 function toggleEventsView() {
@@ -263,6 +300,17 @@ const SETTING_FIELDS = [
   { name: 'tool_nmap', label: 'nmap 路径或命令', section: '外部工具', type: 'text', ph: '留空自动从 PATH 检测；用于服务版本指纹识别' },
   { name: 'screenshot_enabled', label: '启用资产截图（需外部 httpx）', section: '系统功能', type: 'checkbox' },
   { name: 'sensitive_enabled', label: '启用敏感信息检测', section: '系统功能', type: 'checkbox' },
+  { name: 'exposure_enabled', label: '启用高危暴露面探测（Actuator/Druid/.git 等常见入口）', section: '系统功能', type: 'checkbox' },
+  { name: 'recursive_subdomain', label: '递归子域发现深度（对发现的子域再过 crt.sh；1=一层 2=两层，空=关闭；每层约增加 1-3 分钟/目标）', section: '系统功能', type: 'text', ph: '1 或 2，留空关闭' },
+  { name: 'scan_target_concurrency', label: '单次扫描内并行目标数（默认 3，多目标/CIDR 项目整轮耗时≈÷该值）', section: '系统功能', type: 'text' },
+  { name: 'securitytrails_key', label: 'SecurityTrails API Key（被动 DNS 历史子域）', section: '证书透明度 / 子域情报', type: 'password' },
+  { name: 'github_token', label: 'GitHub Token（代码搜索泄露，需 repo 权限）', section: '证书透明度 / 子域情报', type: 'password' },
+  { name: 'virustotal_key', label: 'VirusTotal API Key（历史子域，免费 500 次/天）', section: '证书透明度 / 子域情报', type: 'password' },
+  { name: 'webhook_url', label: 'Webhook 通知地址（事件产生时 POST，空 = 关闭）', section: '系统功能', type: 'text', ph: '例：https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx' },
+  { name: 'webhook_secret', label: 'Webhook 签名头（可选，请求头 X-Zichan-Secret）', section: '系统功能', type: 'text' },
+  { name: 'webhook_ignore', label: 'Webhook 噪音过滤（逗号分隔关键词，项目名/消息命中即不推送）', section: '系统功能', type: 'text' },
+  { name: 'api_token', label: 'API Token（程序化调用凭证，请求头 X-API-Token；空 = 禁用）', section: '系统功能', type: 'text' },
+  { name: 'max_concurrent_scans', label: '全局并发扫描上限（0 = 不限制）', section: '系统功能', type: 'text', ph: '例：3——超过后新扫描排队等待，避免多项目同时扫描打爆资源' },
   { name: 'event_retention_days', label: '事件保留天数（空 = 永久保留）', section: '系统功能', type: 'text' },
   { name: 'port_range', label: '端口扫描范围（空 = 内置默认端口表，约 160 端口）', section: '系统功能', type: 'text', ph: '例：80,443,1000-2000；全端口填 1-65535（更全面但耗时成倍增加）' },
 ];

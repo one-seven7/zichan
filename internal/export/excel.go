@@ -79,15 +79,35 @@ func FromProject(st *store.Store, proj *model.Project) (*excelize.File, error) {
 	}
 	// ---- 域名汇总 sheet：一行一个域名，多 IP / 多端口合并 ----
 	writeDomainSheet(f, "域名汇总", aggregateDomains(assets))
-	// ---- 每个根域名一个 sheet（明细） ----
+	// ---- 每个根域名一个 sheet（明细，v6.7.0 改 StreamWriter 流式写入：
+	// 十万级资产行不再全量构建 XML DOM，内存占用降一个量级） ----
+	redStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "F85149"}})
+	greenStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "3FB950"}})
 	for _, g := range groups {
 		f.NewSheet(g.sheet)
+		sw, err := f.NewStreamWriter(g.sheet)
+		if err != nil {
+			continue
+		}
+		headCells := make([]any, len(headers))
 		for i, h := range headers {
-			f.SetCellStr(g.sheet, cell(i+1, 1), h)
+			headCells[i] = h
 		}
+		_ = sw.SetRow("A1", headCells)
 		for i, a := range g.assets {
-			writeAssetRow(f, g.sheet, i+2, a)
+			rowNum := i + 2
+			cells := assetCells(rowNum-1, a)
+			opts := excelize.RowOpts{}
+			switch changeColor(a.LastChangeType) {
+			case "F85149":
+				opts.StyleID = redStyle
+			case "3FB950":
+				opts.StyleID = greenStyle
+			}
+			ac, _ := excelize.CoordinatesToCellName(1, rowNum)
+			_ = sw.SetRow(ac, cells, opts)
 		}
+		_ = sw.Flush()
 	}
 	if len(groups) == 0 {
 		const empty = "空"
@@ -97,6 +117,21 @@ func FromProject(st *store.Store, proj *model.Project) (*excelize.File, error) {
 		}
 	}
 	return f, nil
+}
+
+// assetCells 明细行单元格值列表（v6.7.0 从 writeAssetRow 拆出，供流式写入复用）。
+func assetCells(rowNum int, a *model.Asset) []any {
+	status := "在线"
+	if a.RemovedAt != nil {
+		status = "已下线"
+	}
+	host := a.Host
+	if host == "" {
+		host = a.IP
+	}
+	return []any{rowNum, host, a.IP, a.Port, a.Service, a.Scheme, a.Title, a.Server, a.StatusCode, cdnText(a.CDN), a.Source,
+		a.Fingerprint, a.Tags, a.Note,
+		a.FirstSeenAt.Format("2006-01-02 15:04"), a.LastSeenAt.Format("2006-01-02 15:04"), status}
 }
 
 // FromProjectDomains 导出「仅域名」工作簿：每个根域名 sheet 内一行一个域名，
@@ -207,30 +242,41 @@ func sheetName(root string, used map[string]bool) string {
 	return name
 }
 
-// writeAssetRow 写入一行资产（明细行），按变动状态标色：
-// changed / removed 标红，first_seen / back 标绿，无变动不着色。
-func writeAssetRow(f *excelize.File, sheet string, row int, a *model.Asset) {
-	status := "在线"
-	if a.RemovedAt != nil {
-		status = "已下线"
+// writeDomainSheet 写入一个「一行一个域名」的 sheet（v6.7.0：StreamWriter 流式写入）。
+func writeDomainSheet(f *excelize.File, sheet string, rows []domainRow) {
+	f.NewSheet(sheet)
+	sw, err := f.NewStreamWriter(sheet)
+	if err != nil {
+		return
 	}
-	host := a.Host
-	if host == "" {
-		host = a.IP
+	headCells := make([]any, len(domainHeaders))
+	for i, h := range domainHeaders {
+		headCells[i] = h
 	}
-	vals := []any{row - 1, host, a.IP, a.Port, a.Service, a.Scheme, a.Title, a.Server, a.StatusCode, cdnText(a.CDN), a.Source,
-		a.Fingerprint, a.Tags, a.Note,
-		a.FirstSeenAt.Format("2006-01-02 15:04"), a.LastSeenAt.Format("2006-01-02 15:04"), status}
-	for i, v := range vals {
-		c := cell(i+1, row)
-		switch t := v.(type) {
-		case int:
-			f.SetCellValue(sheet, c, t)
-		default:
-			f.SetCellStr(sheet, c, fmt.Sprint(t))
+	_ = sw.SetRow("A1", headCells)
+	redStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "F85149"}})
+	greenStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "3FB950"}})
+	for i, r := range rows {
+		rowNum := i + 2
+		status := "在线"
+		if r.Removed != nil {
+			status = "已下线"
 		}
+		cells := []any{i + 1, r.Host, strings.Join(r.IPs, ","),
+			strings.Join(intStrings(r.Ports), ","),
+			strings.Join(r.Services, ","), r.Title, r.Server, r.Status, cdnText(r.CDN),
+			r.Source, r.First.Format("2006-01-02 15:04"), r.Last.Format("2006-01-02 15:04"), status}
+		opts := excelize.RowOpts{}
+		switch changeColor(r.Change) {
+		case "F85149":
+			opts.StyleID = redStyle
+		case "3FB950":
+			opts.StyleID = greenStyle
+		}
+		ac, _ := excelize.CoordinatesToCellName(1, rowNum)
+		_ = sw.SetRow(ac, cells, opts)
 	}
-	colorRow(f, sheet, row, len(vals), changeColor(a.LastChangeType))
+	_ = sw.Flush()
 }
 
 // domainRow 域名聚合行（一行 = 一个域名，多 IP / 多端口合并）。
@@ -345,35 +391,6 @@ func dedupInts(list []int, v int) []int {
 	return append(list, v)
 }
 
-// writeDomainSheet 写入一个「一行一个域名」的 sheet。
-func writeDomainSheet(f *excelize.File, sheet string, rows []domainRow) {
-	f.NewSheet(sheet)
-	for i, h := range domainHeaders {
-		f.SetCellStr(sheet, cell(i+1, 1), h)
-	}
-	for i, r := range rows {
-		rowNum := i + 2
-		status := "在线"
-		if r.Removed != nil {
-			status = "已下线"
-		}
-		vals := []any{i + 1, r.Host, strings.Join(r.IPs, ","),
-			strings.Join(intStrings(r.Ports), ","),
-			strings.Join(r.Services, ","), r.Title, r.Server, r.Status, cdnText(r.CDN),
-			r.Source, r.First.Format("2006-01-02 15:04"), r.Last.Format("2006-01-02 15:04"), status}
-		for j, v := range vals {
-			c := cell(j+1, rowNum)
-			switch t := v.(type) {
-			case int:
-				f.SetCellValue(sheet, c, t)
-			default:
-				f.SetCellStr(sheet, c, fmt.Sprint(t))
-			}
-		}
-		colorRow(f, sheet, rowNum, len(vals), changeColor(r.Change))
-	}
-}
-
 // intStrings int 列表转字符串列表。
 func intStrings(list []int) []string {
 	out := make([]string, 0, len(list))
@@ -392,22 +409,6 @@ func changeColor(ct string) string {
 		return "3FB950"
 	}
 	return ""
-}
-
-// colorRow 整行字体着色（color 为空则跳过）。
-func colorRow(f *excelize.File, sheet string, row, cols int, color string) {
-	if color == "" {
-		return
-	}
-	style, err := f.NewStyle(&excelize.Style{
-		Font: &excelize.Font{Color: color},
-	})
-	if err != nil {
-		return
-	}
-	for c := 1; c <= cols; c++ {
-		_ = f.SetCellStyle(sheet, cell(c, row), cell(c, row), style)
-	}
 }
 
 // cdnText CDN 布尔转文本。

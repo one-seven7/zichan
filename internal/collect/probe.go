@@ -5,8 +5,11 @@ package collect
 // 并发/超时配置（Options），不引入新的外部依赖，缺工具不影响核心功能。
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
@@ -74,16 +77,40 @@ var webProbePorts = map[int]bool{
 // IsWebPort 判断端口是否值得做 HTTP 指纹探测。
 func IsWebPort(port int) bool { return webProbePorts[port] }
 
-// probeHTTPOnce 单次 HTTP 探测（跟随跳转），返回 (标题, 服务端, 状态码)。失败返回空。
-func probeHTTPOnce(client *http.Client, url string) (string, string, int) {
+// probeHTTPOnce 单次 HTTP 探测（跟随跳转），返回 (标题, 服务端, 状态码, body hash)。
+// v6.10.0：响应体一次性读取（≤128KB），标题与内容 hash 共用一份数据。
+func probeHTTPOnce(client *http.Client, url string) (string, string, int, string) {
 	resp, err := client.Get(url)
 	if err != nil {
-		return "", "", 0
+		return "", "", 0, ""
 	}
 	defer func() { _ = resp.Body.Close() }()
-	title := readTitle(resp.Body, 64*1024) // 复用 httpx 的标题提取（含 UTF-8/GBK/Big5 解码）
+	body, _ := readLimited(resp.Body, 128*1024)
+	title := readTitle(bytes.NewReader(body), int64(len(body))) // 复用 httpx 的标题提取（含 UTF-8/GBK/Big5 解码）
 	server := resp.Header.Get("Server")
-	return title, server, resp.StatusCode
+	return title, server, resp.StatusCode, SHA1Hex(body)
+}
+
+// SHA1Hex 响应体 hash（v6.10.0 内容篡改监控用）。
+func SHA1Hex(b []byte) string {
+	sum := sha1.Sum(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// probeSharedClient 探测链路共享 client（v6.10.0：jsfind/旁站/导入循环调用
+// 不再每次重建连接池；单次探测超时由调用方 ctx deadline 控制）。
+var probeSharedClient = &http.Client{
+	Transport: &http.Transport{
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true}, // 资产测绘场景忽略证书校验
+		ResponseHeaderTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost:   8,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("停止跟随跳转")
+		}
+		return nil
+	},
 }
 
 // ProbeHTTPEndpoint 对 host:port 做 HTTP/HTTPS 双协议探测，返回发现的资产（零或多条）。
@@ -93,19 +120,10 @@ func ProbeHTTPEndpoint(ctx context.Context, host, ip string, port int, timeout t
 	if timeout <= 0 {
 		timeout = 6 * time.Second
 	}
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			TLSClientConfig:       &tls.Config{InsecureSkipVerify: true}, // 资产测绘场景忽略证书校验
-			ResponseHeaderTimeout: timeout,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("停止跟随跳转")
-			}
-			return nil
-		},
-	}
+	// v6.10.0：共享 client（连接池复用），本次探测的超时由 ctx deadline 控制。
+	cctx, ccancel := context.WithTimeout(ctx, timeout)
+	defer ccancel()
+	client := probeSharedClient
 	displayHost := host
 	if displayHost == "" {
 		displayHost = ip
@@ -126,11 +144,11 @@ func ProbeHTTPEndpoint(ctx context.Context, host, ip string, port int, timeout t
 	}
 	for _, t := range tries {
 		select {
-		case <-ctx.Done():
+		case <-cctx.Done():
 			return nil
 		default:
 		}
-		title, server, code := probeHTTPOnce(client, t.url)
+		title, server, code, bodyHash := probeHTTPOnce(client, t.url)
 		if code == 0 {
 			continue
 		}
@@ -143,6 +161,7 @@ func ProbeHTTPEndpoint(ctx context.Context, host, ip string, port int, timeout t
 			Server:     server,
 			StatusCode: code,
 			Service:    ServiceName(port),
+			BodyHash:   bodyHash,
 		}
 		return []*model.Asset{a}
 	}

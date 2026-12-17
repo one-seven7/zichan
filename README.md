@@ -22,6 +22,13 @@ zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创�
 - **事件按域名聚合**：事件页与仪表盘「最近变动事件」默认一行一个域名，多 IP / 多端口合并、类型标签组合（新增 / 上线 / 变更 / 下线 / 手动删除），多条变动的详情合并悬浮展示（过多时截断 +`+N`），可一键切回逐条明细
 - **事件流**：支持按项目与事件类型（新增 / 下线 / 变更 / 上线）双重筛选，资产拆分为域名 / IP / 端口三列
 - **仪表盘**：今日扫描数、在线域名数、今日变动事件数、近 14 天扫描趋势、资产 Top 目标（按根域统计去重域名数）——统计口径统一为域名，端口 / IP 不计入
+- **Webhook 通知**：设置页配置 `webhook_url` 后，资产变动/扫描状态事件实时 POST 到指定地址（可配 `X-Zichan-Secret` 签名头），订阅广播总线与 WS 同源，通知失败不影响扫描
+- **全局并发扫描上限**：`max_concurrent_scans` 设置限制同时进行的扫描数（0 = 不限制），超出的扫描排队等待，手动/定时触发共用，排队期间可取消
+- **v6.7.0 资产增强采集**：TLS 证书（颁发者/有效期/SAN，域名详情弹窗展示，30 天内到期红标）、技术栈指纹（~45 条内置规则：框架/CMS/中间件，资产表新增「技术栈」列）、favicon hash（FOFA 口径 mmh3，可配 fofa 后自动 icon_hash 反查同图标旁站资产）、JS 子域提取（HTTP 探测页面中的同根域候选自动解析入库，来源 jsfind）、高危暴露面探测（`exposure_enabled` 开启后检测 Actuator/Druid/Nacos/.git/Tomcat Manager 等常见未授权入口，命中记 exposure 事件）、CIDR 网段目标（`1.2.3.0/24` 自动展开为单 IP，**含 CIDR 时目标上限自动放宽到 ≥300**）
+- **v6.8.0 扫描面扩展**：**同 IP 旁站反查**（启用 fofa 后对端口扫描确认存活的 IP 自动 `ip=` 反查全部旁站域名，每目标最多 5 个 IP）、**递归子域发现**（`recursive_subdomain` 开启后对发现的子域再过 crt.sh 一层，挖深层子域）、**FOFA 分页全量**（单页 500 封顶 → 最多 4 页 2000 条）、**IPv6 目标支持**（裸地址/方括号形态，全链路 含 AAAA 解析）、**MX/NS/TXT 记录**（根域资产 extra，域名详情弹窗展示）、**UDP 服务探测**（DNS/NTP/SNMP 三个可靠响应协议，有响应才记资产）、**WHOIS 采集**（注册商/到期时间/状态，进程内缓存 7 天）、**跳转链记录**（301/302 链路入 extra）、资产列表**分页控件**（500 条/页）、**扫描模板**（新建项目弹窗 快速/标准/深度 一键预选源）、事件统计口径补全（sensitive/exposure 计入事件数）
+- **v6.9.0 并行扫描与情报源**：**并行目标扫描**（`scan_target_concurrency` 默认 3，多目标/CIDR 项目整轮耗时≈÷该值，单目标采集 panic 不拖垮整轮）、TLS **SAN 反哺子域**（证书里出现的同根域当场解析入库，来源 certsan）、jsfind/旁站资产**探测闭环**（TopPorts 快扫 + Web 口指纹，不再"有名无实"）、CIDR 目标 **Root 归属网段**（Excel 单 sheet）、**子域变异字典**（对项目历史子域首段做 dev/uat/api/v2 等组合变异进 dnsbrute）、**到期告警事件**（TLS 证书/域名 WHOIS 临期 <30 天记事件，30 天去重）、新增 **SecurityTrails 被动 DNS** 与 **GitHub 代码搜索**两个情报源（需配置 key）、**JSON 导出**（`export?format=json`，给 nuclei/爬虫等工具消费）、**一键扫描全部项目**（仪表盘按钮，走并发闸门排队）、资产搜索 LIKE 通配符转义、UDP 123/161 服务名补全
+- **v6.10.0 内容监控与情报深化**：**页面篡改监控**（HTTP 资产响应体 hash 入库，结构指纹未变而内容变化即记「内容变化」事件，30 天去重——配 Webhook 即网页防篡改告警）、**VirusTotal 免费源**（免费 500 次/天，历史子域）、**同根域目标自动归并**（同时输入 a.com 与 sub.a.com 不再重复扫描）、**Swagger/OpenAPI 路径提取**（暴露面命中时解析文档，资产存 API 路径清单）、**SecurityTrails 历史解析 IP**（发现换过站的资产）、**同图标资产聚类**（域名详情弹窗 hash 可点击过滤列表）、**递归子域深度可配**（1/2 层）、**Webhook 噪音过滤**（关键词排除）、GitHub 源限流自动降级；**VirusTotal 免费历史子域源**（补充上一条）+ **同根域目标自动归并**（a.com 与 sub.a.com 同时录入时吸收子域）+ 修复 **mergeAsset 丢弃增强字段** 的隐性 bug（Tech/敏感信息/暴露面等自 v6/v6.7 起在端口扫描行先到时被静默丢失）
+- **v6.12.0 配额保护与运维**：免费情报源**配额缓存**（VirusTotal/SecurityTrails 每项目 24h 只查一次，定时重扫不再烧配额）、**多测绘源 IP 旁站反查**（fofa/hunter/shodan 有 key 即自动反查存活 IP 的全部旁站）、**数据库每日自动备份**（VACUUM INTO，保留最近 7 份 zichan.db.bak-*）、**API Token**（设置页配置后用请求头 X-API-Token 程序化调用全部接口，curl/CI 集成）、**事件流导出**（JSON/Excel，沿用当前筛选）、仪表盘 30s 自动刷新
 - **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
 
 ## 快速开始
@@ -135,6 +142,10 @@ log:
 | `tool_subfinder` / `tool_naabu` / `tool_httpx` / `tool_oneforall` | 外部工具路径或完整命令，留空自动从 PATH 检测；支持 `python D:\tools\x.py {{target}}` 形式（Python 工具，`{{target}}` 为目标占位符），路径可指定目录位置 |
 | `port_range` | 端口扫描范围，如 `80,443,1000-2000` / `1-65535` 全端口（**更全面但耗时成倍增加**）；留空 = 内置默认端口表（约 160 个常用端口） |
 | `screenshot_enabled` / `sensitive_enabled` / `event_retention_days` | 资产截图开关 / 敏感信息检测开关 / 事件保留天数 |
+| `exposure_enabled` | 高危暴露面探测开关（Actuator/Druid/Nacos/.git 等常见未授权入口，命中记 exposure 事件，默认关） |
+| `recursive_subdomain` | 递归子域发现开关（对发现的子域再过 crt.sh 一层，默认关；扫描耗时增加约 1-3 分钟/目标） |
+| `webhook_url` / `webhook_secret` | 事件 Webhook 通知地址（资产变动/扫描状态实时 POST）与可选签名头 `X-Zichan-Secret` |
+| `max_concurrent_scans` | 全局并发扫描上限（0 = 不限制；超出的扫描排队等待） |
 
 除设置页表单外，DNS 爆破字典按「**内置系统字典 → 数据目录自定义文件 → 项目字典**」顺序扫描（所有资产收集完后统一去重）：① 在**数据目录**（数据库所在目录，默认 `data/`，容器内 `/app/data`）放一个 `dict_subdomains_custom.txt`（每行一个词条，支持 `#` 注释），无需重启即时生效；② **项目字典**在各项目里维护（项目详情「批量导入」弹窗内「编辑项目字典」入口，或 `GET/PUT /api/projects/{id}/dict`），导入资产时子域前缀会**自动提取**进字典（逐级剥离，适配三 / 四 / 五级等任意层级域名，如 `a.b.example.com` → `a.b.example.com` / `a.b.example` / `a.b` / `a`），重扫时叠加在系统字典之后一起扫。
 

@@ -21,7 +21,7 @@ func (p *PortScanCollector) Name() string { return SrcPortScan }
 
 // serviceNames 常见端口服务映射。
 var serviceNames = map[int]string{
-	21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns",
+	21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 123: "ntp", 161: "snmp",
 	80: "http", 81: "http", 88: "kerberos", 110: "pop3", 111: "rpc",
 	135: "msrpc", 139: "netbios", 143: "imap", 389: "ldap", 443: "https",
 	445: "smb", 465: "smtps", 500: "isakmp", 515: "printer", 523: "db2",

@@ -33,7 +33,8 @@ type Server struct {
 	Auth     *authManager   // 单账户登录认证（nil = 认证不可用，直接放行）
 	Updater  *update.Manager
 
-	cleanupStop chan struct{} // 事件保留期清理任务停止信号（StopCleanup 关闭）
+	cleanupStop chan struct{}      // 事件保留期清理任务停止信号（StopCleanup 关闭）
+	webhookPub  *webhookPublisher  // v6.7.0 事件 Webhook 通知发布器
 }
 
 // NewServer 构造 HTTP 服务。
@@ -70,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/projects/{id}", s.handleDeleteProject)
 	mux.HandleFunc("POST /api/projects/{id}/scan", s.handleTriggerScan)
+	mux.HandleFunc("POST /api/scan-all", s.handleScanAll)
 	mux.HandleFunc("POST /api/projects/{id}/scan/stop", s.handleStopScan)
 	mux.HandleFunc("GET /api/projects/{id}/runs", s.handleListRuns)
 	mux.HandleFunc("GET /api/projects/{id}/assets", s.handleListAssets)
@@ -85,6 +87,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/projects/{id}/export", s.handleExport)
 	mux.HandleFunc("GET /api/events", s.handleListEvents)
+	mux.HandleFunc("GET /api/events/export", s.handleEventsExport)
 	mux.HandleFunc("GET /api/ws", s.handleWS)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)

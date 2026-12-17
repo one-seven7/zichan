@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"net"
+	"strconv"
 	"strings"
 
 	"zichan/internal/collect"
@@ -8,6 +10,8 @@ import (
 )
 
 // ParseTargets 解析用户输入的原始目标串（支持逗号/换行/空格/分号分隔）。
+// v6.7.0：支持 CIDR 网段目标（如 1.2.3.0/24）——展开为单 IP 目标（跳过网络地址
+// 与广播地址），与普通目标一起受 maxTargets 上限约束。
 // 每个目标被清洗为域名或 IP；超出 maxTargets 时截断。
 func ParseTargets(raw string, maxTargets int) []*collect.Target {
 	if maxTargets <= 0 {
@@ -18,9 +22,50 @@ func ParseTargets(raw string, maxTargets int) []*collect.Target {
 	})
 	seen := map[string]bool{}
 	var out []*collect.Target
+	// v6.7.1：目标含 CIDR 时自动放宽单项目目标上限至 ≥300——/24 有 254 个可用 IP，
+	// 默认 maxTargets=50 会把 CIDR 截掉大半（解析阶段无法外部干预）。
+	for _, f := range fields {
+		h := collect.SanitizeHost(f)
+		if h != "" && strings.Contains(h, "/") {
+			if _, ok := expandCIDR(h); ok {
+				if maxTargets < 300 {
+					maxTargets = 300
+				}
+				break
+			}
+		}
+	}
 	for _, f := range fields {
 		h := collect.SanitizeHost(f)
 		if h == "" || seen[h] {
+			continue
+		}
+		// CIDR 网段：展开为单 IP 目标。v6.9.0：Root 统一用网段串（如 1.2.3.0/24）
+		// ——此前每个 IP 独立 Root，/24 导出 Excel 会生成 254 个 sheet。
+		// Host=IP（资产域名列展示 IP）、IsIP=true。
+		if ips, ok := expandCIDR(h); ok {
+			for _, ip := range ips {
+				if seen[ip] {
+					continue
+				}
+				seen[ip] = true
+				out = append(out, &collect.Target{Raw: ip, Root: h, Host: ip, IsIP: true})
+				if len(out) >= maxTargets {
+					return out
+				}
+			}
+			continue
+		}
+		// IPv6 目标（v6.7.1：裸地址或 [方括号] 形态）——归一化后按 IP 目标处理。
+		if v6 := collect.NormalizeIPv6(h); v6 != "" {
+			if seen[v6] {
+				continue
+			}
+			seen[v6] = true
+			out = append(out, &collect.Target{Raw: f, Root: v6, Host: v6, IsIP: true})
+			if len(out) >= maxTargets {
+				break
+			}
 			continue
 		}
 		seen[h] = true
@@ -30,7 +75,71 @@ func ParseTargets(raw string, maxTargets int) []*collect.Target {
 			break
 		}
 	}
-	return out
+	// v6.10.0 同根域归并：子域目标与其注册域同时录入时吸收子域——扫根域会经
+	// 子域发现天然覆盖它们，避免重复探测（a.com + www.a.com + sub.a.com → 只扫 a.com）。
+	return dedupeSubTargets(out)
+}
+
+// dedupeSubTargets 吸收被其他目标包含的子域目标（精确后缀匹配，IP 目标不受影响）。
+func dedupeSubTargets(targets []*collect.Target) []*collect.Target {
+	keep := make([]*collect.Target, 0, len(targets))
+	for _, t := range targets {
+		if t.IsIP {
+			keep = append(keep, t)
+			continue
+		}
+		subsumed := false
+		for _, o := range targets {
+			if o == t || o.IsIP || t.Root == o.Root {
+				continue
+			}
+			if strings.HasSuffix(t.Root, "."+o.Root) {
+				subsumed = true
+				logLine("", "目标归并: "+t.Root+" 已被 "+o.Root+" 覆盖，跳过重复扫描")
+				break
+			}
+		}
+		if !subsumed {
+			keep = append(keep, t)
+		}
+	}
+	return keep
+}
+
+// expandCIDR 判断并展开 CIDR 网段（仅 IPv4，如 "1.2.3.0/24"）。
+// 跳过网络地址与广播地址；非法格式返回 ok=false（按普通目标清洗处理）。
+func expandCIDR(s string) ([]string, bool) {
+	i := strings.IndexByte(s, '/')
+	if i < 0 {
+		return nil, false
+	}
+	ipStr, maskStr := s[:i], s[i+1:]
+	if !collect.IsIPv4(ipStr) {
+		return nil, false
+	}
+	bits, err := strconv.Atoi(maskStr)
+	if err != nil || bits < 8 || bits > 32 {
+		return nil, false
+	}
+	base := net.ParseIP(ipStr).To4()
+	if base == nil {
+		return nil, false
+	}
+	mask := net.CIDRMask(bits, 32)
+	network := base.Mask(mask)
+	// 展开上限：最多 /24（256 个地址）——更大网段应分批录入，防止误输入
+	// 0.0.0.0/0 直接撑爆目标上限（受 ParseTargets 的 maxTargets 截断双保险）。
+	if bits < 24 {
+		return nil, false
+	}
+	var out []string
+	for b := 1; b < (1 << (32 - bits)) - 1; b++ {
+		ip := make(net.IP, 4)
+		copy(ip, network)
+		ip[3] = network[3] | byte(b)
+		out = append(out, ip.String())
+	}
+	return out, true
 }
 
 // NormalizeTargets 清洗目标列表：去空白、去协议前缀、去端口尾巴、去重。

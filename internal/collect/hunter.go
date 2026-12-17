@@ -140,3 +140,19 @@ func (h *HunterCollector) search(ctx context.Context, query string, pages, pageS
 func base64Str(s string) string {
 	return base64.StdEncoding.EncodeToString([]byte(s))
 }
+
+// IPQuery Hunter IP 反查（v6.12.0）：检索指定 IP 上的全部站点（含不相关域名），
+// 与 FOFA ip= 反查同用途。产物由调用方补 ProjectID/Root/Source。
+func (h *HunterCollector) IPQuery(ctx context.Context, ip string, size int) ([]*model.Asset, error) {
+	if h.Key == "" {
+		return nil, fmt.Errorf("未配置 hunter_key")
+	}
+	if ip == "" {
+		return nil, nil
+	}
+	pages := (size + 99) / 100
+	if pages < 1 {
+		pages = 1
+	}
+	return h.search(ctx, fmt.Sprintf(`ip="%s"`, ip), pages, 100)
+}

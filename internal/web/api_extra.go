@@ -34,6 +34,23 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 	onlyActive := q.Get("active") != "0"
 	limit := atoi(q.Get("limit"), 200)
 	offset := atoi(q.Get("offset"), 0)
+	// v6.10.0 同图标聚类：?icon=<hash> 过滤持有该 favicon 的资产。
+	if icon := q.Get("icon"); icon != "" {
+		assets, total, err := s.Store.ListAssetsByIcon(pathID(r), icon, limit)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if assets == nil {
+			assets = []*model.Asset{}
+		}
+		tags, _ := s.Store.ListAssetTags(pathID(r))
+		if tags == nil {
+			tags = []string{}
+		}
+		writeJSON(w, 200, map[string]any{"total": total, "items": assets, "tags": tags})
+		return
+	}
 	if q.Get("agg") == "1" {
 		rows, total, err := s.Store.ListHostAssets(pathID(r), root, host, tag, onlyActive, limit, offset)
 		if err != nil {
@@ -63,6 +80,48 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		tags = []string{}
 	}
 	writeJSON(w, 200, map[string]any{"total": total, "items": assets, "tags": tags})
+}
+
+// handleEventsExport GET /api/events/export —— 事件流导出（v6.12.0）。
+// 支持与 /api/events 相同的 project_id / type 过滤；format=json 或 xlsx（默认）。
+func (s *Server) handleEventsExport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	projectID := q.Get("project_id")
+	evType := q.Get("type")
+	limit := atoi(q.Get("limit"), 50000)
+	if limit > 200000 {
+		limit = 200000
+	}
+	events, _, err := s.Store.ListEvents(projectID, evType, limit, 0)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	names := map[string]string{}
+	if projects, err := s.Store.ListProjects(); err == nil {
+		for _, p := range projects {
+			names[p.ID] = p.Name
+		}
+	}
+	if q.Get("format") == "json" {
+		data, err := export.EventsJSON(events, names)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape("事件导出_"+time.Now().Format("20060102_150405")+".json"))
+		_, _ = w.Write(data)
+		return
+	}
+	f, err := export.EventsExcel(events, names)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape("事件导出_"+time.Now().Format("20060102_150405")+".xlsx"))
+	_ = f.Write(w)
 }
 
 // handleListEvents GET /api/projects/{id}/events 或 GET /api/events
@@ -111,6 +170,18 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if writeStoreErr(w, err) {
 		return
 	}
+	// v6.9.0：?format=json —— 项目资产 JSON 导出（给 nuclei/爬虫等外部工具消费）。
+	if r.URL.Query().Get("format") == "json" {
+		data, err := export.FromProjectJSON(s.Store, p)
+		if err != nil {
+			writeErr(w, 500, "生成 JSON 失败: "+err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.JSONFileName(p)))
+		_, _ = w.Write(data)
+		return
+	}
 	domainsOnly := r.URL.Query().Get("type") == "domains"
 	var f *excelize.File
 	if domainsOnly {
@@ -152,6 +223,17 @@ type settingsPayload struct {
 	// 功能开关与系统设置（checkbox 语义：勾选=1，取消=空即清除）。
 	ScreenshotEnabled  string `json:"screenshot_enabled"`
 	SensitiveEnabled   string `json:"sensitive_enabled"`
+	ExposureEnabled    string `json:"exposure_enabled"`    // v6.7.0 高危暴露面探测开关
+	RecursiveSubdomain string `json:"recursive_subdomain"`   // v6.7.1 一层递归子域发现开关
+	ScanTargetConc     string `json:"scan_target_concurrency"` // v6.9.0 单次扫描内并行目标数（默认 3）
+	SecurityTrailsKey  string `json:"securitytrails_key"`  // v6.9.0 SecurityTrails key
+	GitHubToken        string `json:"github_token"`        // v6.9.0 GitHub 代码搜索 token
+	VirusTotalKey      string `json:"virustotal_key"`     // v6.10.0 VirusTotal key
+	APIToken           string `json:"api_token"`          // v6.12.0 程序化调用 Token（空=禁用）
+	WebhookURL         string `json:"webhook_url"`         // v6.7.0 事件 Webhook 通知地址
+	WebhookSecret      string `json:"webhook_secret"`      // v6.7.0 Webhook 签名头
+	WebhookIgnore      string `json:"webhook_ignore"`      // v6.10.0 Webhook 噪音过滤关键词（逗号分隔）
+	MaxConcurrentScans string `json:"max_concurrent_scans"` // v6.7.0 全局并发扫描上限（0 = 不限制）
 	EventRetentionDays string `json:"event_retention_days"`
 	PortRange          string `json:"port_range"` // 端口扫描范围（如 "80,443,1000-2000"，空 = 内置默认端口表）
 }
@@ -180,6 +262,17 @@ var settingFields = []struct {
 	{"tool_nmap", "text", func(p *settingsPayload) string { return p.ToolNmap }},
 	{"screenshot_enabled", "text", func(p *settingsPayload) string { return p.ScreenshotEnabled }},
 	{"sensitive_enabled", "text", func(p *settingsPayload) string { return p.SensitiveEnabled }},
+	{"exposure_enabled", "text", func(p *settingsPayload) string { return p.ExposureEnabled }},
+	{"recursive_subdomain", "text", func(p *settingsPayload) string { return p.RecursiveSubdomain }},
+	{"scan_target_concurrency", "text", func(p *settingsPayload) string { return p.ScanTargetConc }},
+	{"securitytrails_key", "text", func(p *settingsPayload) string { return p.SecurityTrailsKey }},
+	{"github_token", "text", func(p *settingsPayload) string { return p.GitHubToken }},
+	{"virustotal_key", "text", func(p *settingsPayload) string { return p.VirusTotalKey }},
+	{"api_token", "text", func(p *settingsPayload) string { return p.APIToken }},
+	{"webhook_url", "text", func(p *settingsPayload) string { return p.WebhookURL }},
+	{"webhook_secret", "text", func(p *settingsPayload) string { return p.WebhookSecret }},
+	{"webhook_ignore", "text", func(p *settingsPayload) string { return p.WebhookIgnore }},
+	{"max_concurrent_scans", "text", func(p *settingsPayload) string { return p.MaxConcurrentScans }},
 	{"event_retention_days", "text", func(p *settingsPayload) string { return p.EventRetentionDays }},
 	{"port_range", "text", func(p *settingsPayload) string { return p.PortRange }},
 }

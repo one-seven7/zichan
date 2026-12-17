@@ -167,6 +167,37 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]string{"status": "started"})
 }
 
+// handleScanAll POST /api/scan-all —— 一键触发全部待扫描（idle）项目的扫描。
+// v6.9.0：批量编排入口，各项目走既有并发闸门（max_concurrent_scans）排队执行。
+func (s *Server) handleScanAll(w http.ResponseWriter, r *http.Request) {
+	projects, err := s.Store.ListProjects()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	started := 0
+	for _, p := range projects {
+		if p.Status != "idle" {
+			continue // running/error 项目不重复触发（error 由用户自行排查后重试）
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+		h := s.Pipeline.Cancels.Store(p.ID, cancel)
+		go func(id string, cancel context.CancelFunc, h *engine.CancelHandle) {
+			defer s.Pipeline.Cancels.Delete(id, h)
+			defer cancel()
+			proj, err := s.Store.GetProject(id)
+			if err != nil {
+				return
+			}
+			if _, err := s.Pipeline.Scan(ctx, proj); err != nil {
+				engine.LogRequest("SCAN", proj.Name, 500)
+			}
+		}(p.ID, cancel, h)
+		started++
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "started": started})
+}
+
 // handleStopScan POST /api/projects/{id}/scan/stop —— 取消项目进行中的扫描。
 // 通过 ctx 取消让流水线尽快收敛（采集器/解析均带 ctx 检查），
 // 随后扫描按取消错误收尾：run 置 error、项目状态释放回 idle。

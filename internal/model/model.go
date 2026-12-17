@@ -45,8 +45,14 @@ type Asset struct {
 	Fingerprint    string `json:"fingerprint"`  // 服务指纹（nmap -sV 识别的 product/version 等）
 	Screenshot     string `json:"screenshot"`   // 截图相对路径（data/screenshots/ 下文件名，空 = 无）
 	Leaks          string `json:"leaks"`        // 敏感信息泄露发现 JSON（[{rule,match,excerpt}]，空 = 无）
-	Tags           string `json:"tags"`         // 用户自定义标签（逗号分隔，人工维护，扫描不覆盖）
-	Note           string `json:"note"`         // 用户自定义备注（人工维护，扫描不覆盖）
+	Tags           string `json:"tags"`           // 用户自定义标签（逗号分隔，人工维护，扫描不覆盖）
+	Note           string `json:"note"`           // 用户自定义备注（人工维护，扫描不覆盖）
+	// v6.7.0 资产增强采集字段（空 = 未采集/不适用）：
+	Tech       string     `json:"tech"`        // 技术栈指纹（逗号分隔：框架/CMS/语言/中间件）
+	TLSIssuer  string     `json:"tls_issuer"`  // TLS 证书颁发者（CN/O）
+	TLSNotAfter *time.Time `json:"tls_not_after,omitempty"` // TLS 证书有效期截止
+	Exposure   string     `json:"exposure"`    // 高危暴露面命中（JSON 数组：[{path,title}]）
+	BodyHash   string     `json:"body_hash"`   // v6.10.0 HTTP 响应体 hash（内容篡改监控）
 }
 
 // AssetKey 用于资产去重的业务键。

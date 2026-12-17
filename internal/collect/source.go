@@ -48,6 +48,10 @@ func RunSubdomainSources(ctx context.Context, proj *model.Project, tgt *Target, 
 			c = &URLScanCollector{Key: opt.Tools["urlscan_key"]}
 		case SrcDNSBrute:
 			c = &DNSBruteCollector{}
+		case SrcSecurityTrails:
+			c = &SecurityTrailsCollector{Key: opt.Tools["securitytrails_key"]}
+		case SrcGitHub:
+			c = &GitHubCollector{Token: opt.Tools["github_token"]}
 		case SrcOneForAll:
 			if cc, ok := Get(SrcOneForAll); ok {
 				c = cc
@@ -162,8 +166,8 @@ func RunPortSources(ctx context.Context, proj *model.Project, tgt *Target, enabl
 	return m
 }
 
-// RunHTTPSource 运行 HTTP 探测。
-func RunHTTPSource(ctx context.Context, proj *model.Project, tgt *Target, enabled []string, opt Options, probes []Probe) []*model.Asset {
+// RunHTTPSource 运行 HTTP 探测，返回 (资产, JS 提取的同根域候选列表)。
+func RunHTTPSource(ctx context.Context, proj *model.Project, tgt *Target, enabled []string, opt Options, probes []Probe) ([]*model.Asset, []string) {
 	has := false
 	for _, name := range enabled {
 		if name == SrcHTTPProbe {
@@ -172,7 +176,7 @@ func RunHTTPSource(ctx context.Context, proj *model.Project, tgt *Target, enable
 		}
 	}
 	if !has || len(probes) == 0 {
-		return nil
+		return nil, nil
 	}
 	t := *tgt
 	t.Probes = probes
@@ -180,9 +184,9 @@ func RunHTTPSource(ctx context.Context, proj *model.Project, tgt *Target, enable
 	assets, err := h.Collect(ctx, proj, &t, opt)
 	if err != nil {
 		opt.Logf("[httpx] 探测失败: %v", err)
-		return nil
+		return assets, nil
 	}
-	return assets
+	return assets, h.jsHosts
 }
 
 // RunCyberspaceSources 运行网络空间测绘类采集器

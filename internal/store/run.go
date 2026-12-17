@@ -370,35 +370,71 @@ func containsInt(list []int, v int) bool {
 // InsertEventsBatch 事务批量写入变动事件（大项目入库提速）。
 // 单批分片 100 条（每条 9 参数 = 900，贴近 999 上限）。
 func (s *Store) InsertEventsBatch(events []*model.AssetEvent) error {
-	if len(events) == 0 {
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`INSERT INTO asset_events(project_id,run_id,type,asset_key,host,ip,port,detail,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
+	// v6.7.0：分片事务提交（每片 100 条）——缩短写锁持有时间，降低与并发扫描
+	// 长事务互斥导致 SQLITE_BUSY 的概率；分片间失败即中止，已提交分片不回滚
+	//（事件丢失属可容忍损耗，分片上限保护语义不变）。
 	const chunk = 100
 	for start := 0; start < len(events); start += chunk {
 		end := start + chunk
 		if end > len(events) {
 			end = len(events)
 		}
-		for _, e := range events[start:end] {
-			if e.CreatedAt.IsZero() {
-				e.CreatedAt = time.Now()
-			}
-			if _, err := stmt.Exec(e.ProjectID, e.RunID, e.Type, e.AssetKey, e.Host, e.IP, e.Port, e.Detail, fmtTime(e.CreatedAt)); err != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if err := func() error {
+			stmt, err := tx.Prepare(`INSERT INTO asset_events(project_id,run_id,type,asset_key,host,ip,port,detail,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+			if err != nil {
 				return err
 			}
+			defer stmt.Close()
+			for _, e := range events[start:end] {
+				if e.CreatedAt.IsZero() {
+					e.CreatedAt = time.Now()
+				}
+				if _, err := stmt.Exec(e.ProjectID, e.RunID, e.Type, e.AssetKey, e.Host, e.IP, e.Port, e.Detail, fmtTime(e.CreatedAt)); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		}(); err != nil {
+			_ = tx.Rollback()
+			return err
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+// HasRecentEvent 项目内 withinDays 天内是否已存在同类型同资产键事件（v6.9.0 告警去重）。
+func (s *Store) HasRecentEvent(projectID, eventType, assetKey string, withinDays int) bool {
+	var cnt int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM asset_events WHERE project_id=? AND type=? AND asset_key=? AND created_at>=?`,
+		projectID, eventType, assetKey, fmtTime(time.Now().Add(-time.Duration(withinDays)*24*time.Hour))).Scan(&cnt)
+	return cnt > 0
+}
+
+// CleanupNoiseFirstSeen 一次性清理历史 first_seen 噪音事件（v6.6.1 前键序错位 bug
+// 导致每轮重扫把全部存量资产误报 first_seen，事件表按「同项目同资产键」保留了
+// 每轮一条的重复）。口径：同 project_id+asset_key 仅保留最早一条 first_seen；
+// 只处理 asset_key<>'' 的扫描事件（run_id=0 的手工导入汇总事件不带资产键，不参与）。
+// 一次性：完成即写 settings 标记，后续调用幂等空操作。返回删除条数。
+func (s *Store) CleanupNoiseFirstSeen() (int64, error) {
+	if v, _ := s.GetSetting("noise_cleanup_done"); v == "1" {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM asset_events WHERE type='first_seen' AND asset_key<>''
+		AND id NOT IN (
+			SELECT MIN(id) FROM asset_events
+			WHERE type='first_seen' AND asset_key<>''
+			GROUP BY project_id, asset_key
+		)`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	_ = s.SetSetting("noise_cleanup_done", "1")
+	return n, nil
 }
 
 // CleanupOldEvents 删除指定天数之前的变动事件（event_retention_days 设置的执行体）。

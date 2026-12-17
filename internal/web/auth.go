@@ -30,6 +30,7 @@ var loginPage []byte
 const (
 	authUsername      = "zichan"            // 固定管理账户名（单账户部署）
 	settingAuthPass   = "auth_pass"         // settings 键：bcrypt 密码哈希
+	settingAPIToken   = "api_token"         // settings 键：API Token（v6.12.0，空=禁用）
 	settingAuthSecret = "auth_secret"       // settings 键：会话签名密钥（hex）
 	settingAuthPend   = "auth_pending_pass" // settings 键：首次密码一次性展示（登录页读取后立即删除）
 	sessionCookie     = "zichan_session"    // 会话 Cookie 名
@@ -61,6 +62,8 @@ type authManager struct {
 	secret    []byte    // 会话签名密钥
 	failN     int       // 连续失败计数
 	lockUntil time.Time // 锁定截止时刻（零值 = 未锁定）
+	apiToken   string    // v6.12.0 API Token 缓存（60s 刷新）
+	apiTokenAt time.Time
 }
 
 // newAuthManager 初始化认证：确保签名密钥存在；密码缺失时生成随机密码
@@ -231,10 +234,30 @@ func (a *authManager) cookie() *http.Cookie {
 // validRequest 校验请求 Cookie 中的会话令牌。
 func (a *authManager) validRequest(r *http.Request) bool {
 	c, err := r.Cookie(sessionCookie)
-	if err != nil || c.Value == "" {
-		return false
+	if err == nil && c.Value != "" {
+		return a.checkToken(c.Value)
 	}
-	return a.checkToken(c.Value)
+	// v6.12.0 API Token：程序化调用（CI/脚本）用 X-API-Token 头替代会话 Cookie，
+	// Token 在设置页 api_token 配置（空 = 禁用）。hmac.Equal 防时序侧信道。
+	if h := r.Header.Get("X-API-Token"); h != "" {
+		if tok, ok := a.apiTokenCached(); ok && tok != "" && hmac.Equal([]byte(h), []byte(tok)) {
+			return true
+		}
+	}
+	return false
+}
+
+// apiTokenCached 读 API Token 设置（60s 缓存，避免每请求查库）。
+func (a *authManager) apiTokenCached() (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if time.Since(a.apiTokenAt) < time.Minute {
+		return a.apiToken, true
+	}
+	tok, _ := a.store.GetSetting(settingAPIToken)
+	a.apiToken = strings.TrimSpace(tok)
+	a.apiTokenAt = time.Now()
+	return a.apiToken, true
 }
 
 // allowPath 无需登录即可访问的路径：登录页、静态样式/脚本、登录/登出接口。

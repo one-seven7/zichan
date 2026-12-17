@@ -106,6 +106,15 @@ func (d *DNSBruteCollector) Collect(ctx context.Context, proj *model.Project, tg
 		return nil, nil
 	}
 	var hosts []string
+	// v6.9.0 子域变异（alterx 思路）：对项目历史子域的首段标签做组合变异
+	//（dev/uat/api/v2 等前后缀拼接），与字典合并去重后参与爆破。
+	if len(opt.KnownPrefixes) > 0 {
+		perms := permuteLabels(opt.KnownPrefixes)
+		if len(perms) > 0 {
+			opt.Logf("[dnsbrute] %s 已知前缀 %d 个生成变异词 %d 个", tgt.Root, len(opt.KnownPrefixes), len(perms))
+			hosts = append(hosts, perms...)
+		}
+	}
 	for _, w := range dict {
 		hosts = append(hosts, w+"."+tgt.Root)
 	}
@@ -119,6 +128,53 @@ func (d *DNSBruteCollector) Collect(ctx context.Context, proj *model.Project, tg
 			break // 每主机取首个 IP 即可，详细 IP 由 resolve 阶段补全
 		}
 	}
+	hosts = dedupeHosts(hosts) // v6.10.0：变异词与字典合并去重，避免重复 DNS 查询
 	opt.Logf("[dnsbrute] %s 字典 %d 项，命中 %d", tgt.Root, len(hosts), len(assets))
 	return assets, nil
+}
+
+// dedupeHosts 候选主机去重（v6.10.0：变异词与字典可能有交集）。
+func dedupeHosts(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range in {
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// permuteLabels 对已知子域首段标签生成组合变异词（v6.9.0，alterx 思路）。
+// 规则：12 个常用后缀的 前缀/后缀 双向拼接 + 数字递增，去重后 cap 500。
+func permuteLabels(prefixes []string) []string {
+	if len(prefixes) > 50 {
+		prefixes = prefixes[:50]
+	}
+	suffixes := []string{"dev", "test", "uat", "prod", "pre", "gray", "api", "new", "old", "v2", "backup", "internal"}
+	seen := map[string]bool{}
+	var out []string
+	add := func(w string) {
+		if w != "" && !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	for _, p := range prefixes {
+		if p == "" || len(p) > 30 || IsIPv4(p) {
+			continue
+		}
+		for _, sfx := range suffixes {
+			add(p + "-" + sfx)
+			add(sfx + "-" + p)
+		}
+		add(p + "1")
+		add(p + "2")
+		add(p + "-old")
+	}
+	if len(out) > 500 {
+		out = out[:500]
+	}
+	return out
 }

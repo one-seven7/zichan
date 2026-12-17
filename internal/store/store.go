@@ -116,6 +116,12 @@ var columnMigrations = []struct {
 	{"assets", "note", `ALTER TABLE assets ADD COLUMN note TEXT DEFAULT ''`},
 	{"scan_runs", "progress", `ALTER TABLE scan_runs ADD COLUMN progress INTEGER DEFAULT 0`},
 	{"scan_runs", "stage", `ALTER TABLE scan_runs ADD COLUMN stage TEXT DEFAULT ''`},
+	// v6.7.0 资产增强采集：技术栈指纹 / TLS 证书 / 高危暴露面
+	{"assets", "tech", `ALTER TABLE assets ADD COLUMN tech TEXT DEFAULT ''`},
+	{"assets", "tls_issuer", `ALTER TABLE assets ADD COLUMN tls_issuer TEXT DEFAULT ''`},
+	{"assets", "tls_not_after", `ALTER TABLE assets ADD COLUMN tls_not_after TEXT DEFAULT ''`},
+	{"assets", "exposure", `ALTER TABLE assets ADD COLUMN exposure TEXT DEFAULT ''`},
+	{"assets", "body_hash", `ALTER TABLE assets ADD COLUMN body_hash TEXT DEFAULT ''`},
 }
 
 // postSchema 依赖「加列迁移新增列」的 DDL，必须在 migrateColumns 之后执行——
@@ -223,4 +229,11 @@ func trunc(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// VacuumInto 在线备份到指定路径（SQLite VACUUM INTO，天然一致性与压缩）。
+// v6.12.0 每日自动备份用。
+func (s *Store) VacuumInto(path string) error {
+	_, err := s.db.Exec(`VACUUM INTO ?`, path)
+	return err
 }

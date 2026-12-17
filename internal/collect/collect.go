@@ -5,6 +5,7 @@ package collect
 
 import (
 	"context"
+	"net"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,6 +44,7 @@ type Options struct {
 	DNSConcurrency  int
 	TopPorts        []int             // 端口扫描目标端口列表
 	Dictionary      []string          // 子域名爆破字典
+	KnownPrefixes   []string          // v6.9.0 项目历史子域首段标签（dnsbrute 组合变异用）
 	Tools           map[string]string // 外部工具路径/命令设置（tool_* 键，命令可含 {{target}} 占位符）
 	ScreenshotDir   string            // 截图保存目录（screenshot_enabled=1 时由引擎注入，空 = 截图关闭）
 	Verbose         bool
@@ -119,11 +121,17 @@ const (
 	SrcURLScan      = "urlscan"
 	SrcNmap         = "nmap"
 	SrcImport       = "import" // v6.5 导入资产来源（手工导入 + 存活验证产物）
+	SrcJSFind       = "jsfind" // v6.7.0 页面 JS/链接提取的同根域资产来源
+	SrcCertSAN      = "certsan" // v6.9.0 TLS 证书 SAN 反哺的同根域资产来源
+	SrcSecurityTrails = "securitytrails" // v6.9.0 SecurityTrails 被动 DNS 历史源
+	SrcGitHub       = "github" // v6.9.0 GitHub 代码搜索源（子域/内网泄露）
+	SrcVirusTotal   = "virustotal" // v6.10.0 VirusTotal 历史子域源（免费 500/天）
 )
 
 // AllSources 全部可选采集源（前端展示顺序）。
 var AllSources = []string{
 	SrcSubfinder, SrcCrtsh, SrcCertspotter, SrcChinaz, SrcIntelX, SrcURLScan,
+	SrcSecurityTrails, SrcGitHub, SrcVirusTotal,
 	SrcDNSBrute, SrcResolve, SrcPortScan, SrcNaabu, SrcNmap,
 	SrcHTTPProbe, SrcFOFA, SrcHunter, SrcQuake, SrcZoomEye, SrcCensys, SrcShodan,
 	SrcOneForAll,
@@ -132,6 +140,9 @@ var AllSources = []string{
 // SourceDescriptions 采集源说明（前端展示）。
 var SourceDescriptions = map[string]string{
 	SrcSubfinder:   "subfinder 被动子域名枚举（未安装时自动降级为内置 DoH 枚举，可在设置页指定工具路径）",
+	SrcSecurityTrails: "SecurityTrails 被动 DNS 历史（需在设置页配置 securitytrails_key，检索历史子域）",
+	SrcGitHub:      "GitHub 代码搜索（需在设置页配置 github_token，检索公开代码中的子域/内网泄露）",
+	SrcVirusTotal:  "VirusTotal 历史子域（需在设置页配置 virustotal_key，免费 500 次/天）",
 	SrcCrtsh:       "crt.sh 证书透明度日志子域名收集",
 	SrcCertspotter: "Certspotter 证书透明度子域收集（匿名可用，可配 token 提升配额）",
 	SrcChinaz:      "站长之家子域查询（需在设置页配置 chinaz_key）",
@@ -268,3 +279,23 @@ func IsIPv4(s string) bool {
 
 // isIPv4Str IsIPv4 的包内简写。
 func isIPv4Str(s string) bool { return IsIPv4(s) }
+
+// IsIPv6 判断是否为合法 IPv6 地址（裸地址或 [方括号] 形态，v6.7.1）。
+func IsIPv6(s string) bool {
+	t := strings.Trim(s, "[]")
+	if !strings.Contains(t, ":") {
+		return false
+	}
+	return net.ParseIP(t) != nil
+}
+
+// NormalizeIPv6 归一化 IPv6 输入：剥方括号、转标准小写展开形态。
+// 非法输入返回空串。
+func NormalizeIPv6(s string) string {
+	t := strings.Trim(strings.TrimSpace(s), "[]")
+	ip := net.ParseIP(t)
+	if ip == nil || !strings.Contains(t, ":") {
+		return ""
+	}
+	return ip.String()
+}

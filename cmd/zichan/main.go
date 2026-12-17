@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,8 +42,15 @@ func main() {
 	if n, err := st.ResetStuckScans(); err == nil && n > 0 {
 		fmt.Printf("检测到 %d 个项目处于异常中断的扫描状态，已复位为待扫描\n", n)
 	}
+	// v6.7.0：一次性清理历史 first_seen 噪音事件（键序 bug 时期的重复记录，
+	// 幂等：完成后写 settings 标记不再执行）。
+	if n, err := st.CleanupNoiseFirstSeen(); err == nil && n > 0 {
+		fmt.Printf("已清理历史重复的 first_seen 噪音事件 %d 条\n", n)
+	}
 
-	pipe := &engine.Pipeline{Store: st, DBPath: cfg.Database.Path, DataDir: cfg.Database.Dir(), Cancels: engine.NewCancelRegistry(), Cfg: &engine.EngineConfig{
+	startDailyBackup(st, cfg.Database.Path) // v6.12.0 每日自动备份（保留 7 份）
+
+	pipe := &engine.Pipeline{Store: st, DBPath: cfg.Database.Path, DataDir: cfg.Database.Dir(), Cancels: engine.NewCancelRegistry(), Gate: engine.NewScanGate(), Cfg: &engine.EngineConfig{
 		HTTPTimeout:     time.Duration(cfg.Scan.HTTPTimeoutSec) * time.Second,
 		HTTPConcurrency: cfg.Scan.HTTPConcurrency,
 		PortTimeout:     time.Duration(cfg.Scan.PortTimeoutMs) * time.Millisecond,
@@ -57,8 +65,10 @@ func main() {
 	defer sched.Stop()
 
 	srv := web.NewServer(st, cfg, pipe)
-	srv.StartEventCleanup() // 事件保留期后台清理（event_retention_days 设置）
-	defer srv.StopCleanup() // v6.6.1：优雅退出覆盖事件清理任务
+	srv.StartEventCleanup()      // 事件保留期后台清理（event_retention_days 设置）
+	srv.StartWebhookPublisher()  // v6.7.0 事件 Webhook 通知（webhook_url 设置）
+	defer srv.StopWebhookPublisher() // v6.7.0 优雅退出覆盖 webhook 发布器
+	defer srv.StopCleanup()      // v6.6.1：优雅退出覆盖事件清理任务
 	httpSrv := &http.Server{
 		Addr:    cfg.Addr(),
 		Handler: srv.Handler(),
@@ -111,4 +121,35 @@ func absPath(p string) string {
 		return abs
 	}
 	return p
+}
+
+// startDailyBackup 每日自动备份数据库（v6.12.0）：启动时若最近备份超过 24h
+// 立即备份一次，之后每 24h 一次；保留最近 7 份（zichan.db.bak-YYYYMMDD）。
+// 非致命：失败仅记日志。
+func startDailyBackup(st *store.Store, dbPath string) {
+	go func() {
+		run := func() {
+			out := dbPath + fmt.Sprintf(".bak-%s", time.Now().Format("20060102"))
+			if err := st.VacuumInto(out); err != nil {
+				fmt.Printf("[backup] 备份失败: %v\n", err)
+				return
+			}
+			// 清理 7 天前的备份
+			pattern := dbPath + ".bak-"
+			entries, _ := filepath.Glob(pattern + "*")
+			cutoff := time.Now().AddDate(0, 0, -7).Format("20060102")
+			for _, f := range entries {
+				suffix := strings.TrimPrefix(f, pattern)
+				if len(suffix) == 8 && suffix < cutoff {
+					_ = os.Remove(f)
+				}
+			}
+		}
+		run()
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			run()
+		}
+	}()
 }

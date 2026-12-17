@@ -85,7 +85,14 @@ func (n *NmapCollector) Collect(ctx context.Context, proj *model.Project, tgt *T
 	}
 	if path := externalNmap(opt); path != "" {
 		opt.Logf("[nmap] 调用外部 nmap，识别 %d 个 IP 的服务指纹", len(tgt.IPs))
-		return n.runExternal(ctx, path, proj, tgt, opt)
+		assets, err := n.runExternal(ctx, path, proj, tgt, opt)
+		if err != nil {
+			// v6.7.0：外部 nmap 执行失败时回退内置 banner 抓取——原先整源丢弃
+			//（如 -p 参数异常、XML 解析失败），指纹能力直接消失。
+			opt.Logf("[nmap] 外部 nmap 失败（%v），回退内置 banner 抓取", err)
+			return n.runBanner(ctx, proj, tgt, opt)
+		}
+		return assets, nil
 	}
 	opt.Logf("[nmap] 外部 nmap 不可用，降级内置 banner 抓取（可在设置页配置 tool_nmap）")
 	return n.runBanner(ctx, proj, tgt, opt)

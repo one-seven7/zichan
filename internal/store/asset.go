@@ -13,22 +13,29 @@ import (
 )
 
 // assetCols 为 assets 表通用列。
-const assetCols = `id,project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,removed_at,last_change_type,fingerprint,screenshot,leaks,tags,note`
+const assetCols = `id,project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,removed_at,last_change_type,fingerprint,screenshot,leaks,tags,note,tech,tls_issuer,tls_not_after,exposure,body_hash`
 
 func scanAsset(row interface{ Scan(...any) error }) (*model.Asset, error) {
 	var a model.Asset
 	var cdn int
 	var first, last sql.NullString
 	var removed sql.NullString
+	var tlsNA sql.NullString
 	if err := row.Scan(&a.ID, &a.ProjectID, &a.Root, &a.Host, &a.IP, &a.Port, &a.Service,
 		&a.Scheme, &a.Title, &a.Server, &a.StatusCode, &cdn, &a.Source, &a.Extra,
 		&first, &last, &removed, &a.LastChangeType,
-		&a.Fingerprint, &a.Screenshot, &a.Leaks, &a.Tags, &a.Note); err != nil {
+		&a.Fingerprint, &a.Screenshot, &a.Leaks, &a.Tags, &a.Note,
+		&a.Tech, &a.TLSIssuer, &tlsNA, &a.Exposure, &a.BodyHash); err != nil {
 		return nil, err
 	}
 	a.CDN = cdn != 0
 	a.FirstSeenAt = mustTime(first)
 	a.LastSeenAt = mustTime(last)
+	if tlsNA.Valid && tlsNA.String != "" {
+		if t, e := time.Parse(time.RFC3339, tlsNA.String); e == nil {
+			a.TLSNotAfter = &t
+		}
+	}
 	if removed.Valid && removed.String != "" {
 		if t, e := time.Parse(time.RFC3339, removed.String); e == nil {
 			a.RemovedAt = &t
@@ -53,8 +60,8 @@ func (s *Store) UpsertAsset(a *model.Asset) (inserted bool, err error) {
 		return false, err
 	}
 	existed := cnt > 0
-	_, err = s.db.Exec(`INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = s.db.Exec(`INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks,tech,tls_issuer,tls_not_after,exposure,body_hash)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(project_id,host,ip,port,service) DO UPDATE SET
 		  root=CASE WHEN excluded.root<>'' THEN excluded.root ELSE assets.root END,
 		  scheme=CASE WHEN excluded.scheme<>'' THEN excluded.scheme ELSE assets.scheme END,
@@ -67,11 +74,16 @@ func (s *Store) UpsertAsset(a *model.Asset) (inserted bool, err error) {
 		  fingerprint=CASE WHEN excluded.fingerprint<>'' THEN excluded.fingerprint ELSE assets.fingerprint END,
 		  screenshot=CASE WHEN excluded.screenshot<>'' THEN excluded.screenshot ELSE assets.screenshot END,
 		  leaks=CASE WHEN excluded.leaks<>'' THEN excluded.leaks ELSE assets.leaks END,
+		  tech=CASE WHEN excluded.tech<>'' THEN excluded.tech ELSE assets.tech END,
+		  tls_issuer=CASE WHEN excluded.tls_issuer<>'' THEN excluded.tls_issuer ELSE assets.tls_issuer END,
+		  tls_not_after=CASE WHEN excluded.tls_not_after<>'' THEN excluded.tls_not_after ELSE assets.tls_not_after END,
+		  exposure=CASE WHEN excluded.exposure<>'' THEN excluded.exposure ELSE assets.exposure END,
+	  body_hash=CASE WHEN excluded.body_hash<>'' THEN excluded.body_hash ELSE assets.body_hash END,
 		  removed_at=NULL,
 		  last_seen_at=excluded.last_seen_at`,
 		a.ProjectID, a.Root, a.Host, a.IP, a.Port, a.Service, a.Scheme, a.Title, a.Server,
 		a.StatusCode, boolInt(a.CDN), a.Source, a.Extra, fmtTime(a.FirstSeenAt), now,
-		a.Fingerprint, a.Screenshot, a.Leaks)
+		a.Fingerprint, a.Screenshot, a.Leaks, a.Tech, a.TLSIssuer, tlsNotAfterStr(a), a.Exposure, a.BodyHash)
 	if err != nil {
 		return false, fmt.Errorf("写入资产失败: %w", err)
 	}
@@ -84,6 +96,14 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// tlsNotAfterStr 时间指针转 RFC3339 串（nil → 空串）。
+func tlsNotAfterStr(a *model.Asset) string {
+	if a.TLSNotAfter == nil {
+		return ""
+	}
+	return fmtTime(*a.TLSNotAfter)
 }
 
 // GetAsset 按业务键查询资产。
@@ -159,8 +179,11 @@ func assetWhere(projectID, root, host, tag string, onlyActive bool) (string, []a
 		}
 	}
 	if host != "" {
-		conds = append(conds, "(host LIKE ? OR ip LIKE ?)")
-		args = append(args, "%"+host+"%", "%"+host+"%")
+		// v6.7.1：LIKE 通配符转义——搜索框输入 % / _ 会被当通配符（搜 "100%"
+		// 意外命中任意中间字符；下划线同理）。
+		escaped := likeEscape(host)
+		conds = append(conds, "(host LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\')")
+		args = append(args, "%"+escaped+"%", "%"+escaped+"%")
 	}
 	if tag != "" {
 		// tags 为逗号分隔串：LIKE 匹配任一段（前后加逗号归一化避免子串误命中）。
@@ -320,6 +343,7 @@ type HostAsset struct {
 	Titles     []string `json:"titles"`      // 非空标题（去重）
 	Servers    []string `json:"servers"`     // 非空 Server（去重）
 	Tags       []string `json:"tags"`        // 组内人工标签（去重）
+	IconHash   string   `json:"icon_hash,omitempty"` // v6.10.0 组内 favicon hash（同图标聚类）
 	Note       string   `json:"note"`        // 组内首个非空备注
 	IPCount    int      `json:"ip_count"`    // 去重 IP 数
 	PortCount  int      `json:"port_count"`  // 去重端口数
@@ -417,10 +441,15 @@ func (s *Store) ListHostAssets(projectID, root, q, tag string, onlyActive bool, 
 			t := *a.RemovedAt
 			g.RemovedAt = &t
 		}
-		if a.FirstSeenAt.Before(g.FirstSeenAt) {
+		// v6.7.1：首现时间取组内最早的非零值（主记录可能是无 first_seen 的纯端口行，
+		// 零值哨兵显示 "-" 的外观问题）。
+		if !a.FirstSeenAt.IsZero() && (g.FirstSeenAt.IsZero() || a.FirstSeenAt.Before(g.FirstSeenAt)) {
 			g.FirstSeenAt = a.FirstSeenAt
 		}
 		if a.LastSeenAt.After(g.LastSeenAt) {
+			g.LastSeenAt = a.LastSeenAt
+		}
+		if g.LastSeenAt.IsZero() {
 			g.LastSeenAt = a.LastSeenAt
 		}
 		g.Source = a.Source // 组内取最后一条（排序后首条）即可
@@ -502,8 +531,8 @@ func itoaBatch(n int) string { return strconv.Itoa(n) }
 
 // upsertAssetStmt 批量 upsert 单条 SQL（与 UpsertAsset 相同语义：指纹字段非空新值覆盖旧值；
 // tags / note 为人工维护字段，upsert 永不触碰）。
-const upsertAssetStmt = `INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks)
-	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+const upsertAssetStmt = `INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks,tech,tls_issuer,tls_not_after,exposure,body_hash)
+	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(project_id,host,ip,port,service) DO UPDATE SET
 	  root=CASE WHEN excluded.root<>'' THEN excluded.root ELSE assets.root END,
 	  scheme=CASE WHEN excluded.scheme<>'' THEN excluded.scheme ELSE assets.scheme END,
@@ -516,51 +545,67 @@ const upsertAssetStmt = `INSERT INTO assets(project_id,root,host,ip,port,service
 	  fingerprint=CASE WHEN excluded.fingerprint<>'' THEN excluded.fingerprint ELSE assets.fingerprint END,
 	  screenshot=CASE WHEN excluded.screenshot<>'' THEN excluded.screenshot ELSE assets.screenshot END,
 	  leaks=CASE WHEN excluded.leaks<>'' THEN excluded.leaks ELSE assets.leaks END,
+	  tech=CASE WHEN excluded.tech<>'' THEN excluded.tech ELSE assets.tech END,
+	  tls_issuer=CASE WHEN excluded.tls_issuer<>'' THEN excluded.tls_issuer ELSE assets.tls_issuer END,
+	  tls_not_after=CASE WHEN excluded.tls_not_after<>'' THEN excluded.tls_not_after ELSE assets.tls_not_after END,
+	  exposure=CASE WHEN excluded.exposure<>'' THEN excluded.exposure ELSE assets.exposure END,
+	  body_hash=CASE WHEN excluded.body_hash<>'' THEN excluded.body_hash ELSE assets.body_hash END,
 	  removed_at=NULL,
 	  last_seen_at=excluded.last_seen_at`
 
-// UpsertAssetsBatch 事务批量 upsert 资产（大项目入库提速：单事务替代逐条自动提交）。
-// 返回新增条数（写入前不存在即视为新增，语义与逐条 UpsertAsset 一致）。任一条失败整体回滚。
+// UpsertAssetsBatch 批量 upsert 资产（v6.7.0：分片事务——每 200 条一个事务提交，
+// 缩短单次写锁持有时间，降低与并发扫描长事务互斥导致 SQLITE_BUSY 的概率；
+// 返回新增条数。分片间失败即中止，已提交分片不回滚（幂等 upsert 可重跑）。
 func (s *Store) UpsertAssetsBatch(assets []*model.Asset) (int, error) {
 	if len(assets) == 0 {
 		return 0, nil
 	}
-	keys := make([]model.AssetKey, 0, len(assets))
-	for _, a := range assets {
-		keys = append(keys, a.Key())
-	}
-	pre, err := s.GetAssetsByKeys(assets[0].ProjectID, keys)
-	if err != nil {
-		return 0, err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(upsertAssetStmt)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	now := fmtTime(time.Now())
 	inserted := 0
-	for _, a := range assets {
-		if a.FirstSeenAt.IsZero() {
-			a.FirstSeenAt = time.Now()
+	now := fmtTime(time.Now())
+	for start := 0; start < len(assets); start += batchChunkSize {
+		end := start + batchChunkSize
+		if end > len(assets) {
+			end = len(assets)
 		}
-		a.LastSeenAt = time.Now()
-		if _, ok := pre[a.Host+"|"+itoaBatch(a.Port)+"|"+a.IP+"|"+a.Service]; !ok {
-			inserted++
+		chunk := assets[start:end]
+		keys := make([]model.AssetKey, 0, len(chunk))
+		for _, a := range chunk {
+			keys = append(keys, a.Key())
 		}
-		if _, err := stmt.Exec(a.ProjectID, a.Root, a.Host, a.IP, a.Port, a.Service,
-			a.Scheme, a.Title, a.Server, a.StatusCode, boolInt(a.CDN), a.Source, a.Extra,
-			fmtTime(a.FirstSeenAt), now, a.Fingerprint, a.Screenshot, a.Leaks); err != nil {
-			return 0, fmt.Errorf("批量写入资产失败 (%s): %w", a.Host, err)
+		pre, err := s.GetAssetsByKeys(assets[0].ProjectID, keys)
+		if err != nil {
+			return inserted, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
+		tx, err := s.db.Begin()
+		if err != nil {
+			return inserted, err
+		}
+		if err := func() error {
+			stmt, err := tx.Prepare(upsertAssetStmt)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, a := range chunk {
+				if a.FirstSeenAt.IsZero() {
+					a.FirstSeenAt = time.Now()
+				}
+				a.LastSeenAt = time.Now()
+				if _, ok := pre[a.Host+"|"+itoaBatch(a.Port)+"|"+a.IP+"|"+a.Service]; !ok {
+					inserted++
+				}
+				if _, err := stmt.Exec(a.ProjectID, a.Root, a.Host, a.IP, a.Port, a.Service,
+					a.Scheme, a.Title, a.Server, a.StatusCode, boolInt(a.CDN), a.Source, a.Extra,
+					fmtTime(a.FirstSeenAt), now, a.Fingerprint, a.Screenshot, a.Leaks,
+					a.Tech, a.TLSIssuer, tlsNotAfterStr(a), a.Exposure, a.BodyHash); err != nil {
+					return fmt.Errorf("批量写入资产失败 (%s): %w", a.Host, err)
+				}
+			}
+			return tx.Commit()
+		}(); err != nil {
+			_ = tx.Rollback()
+			return inserted, err
+		}
 	}
 	return inserted, nil
 }
@@ -576,54 +621,54 @@ func markKeysSQL(chunk []model.AssetKey) (string, []any) {
 	return strings.Join(conds, " OR "), args
 }
 
-// MarkAssetsChangeTypeBatch 批量写入变动类型（事务分批，替代逐条 UPDATE）。
+// MarkAssetsChangeTypeBatch 批量写入变动类型（v6.7.0：分片事务提交，每片 200 键）。
 // ct = first_seen / back / changed。
 func (s *Store) MarkAssetsChangeTypeBatch(projectID string, keys []model.AssetKey, ct string) error {
-	if len(keys) == 0 {
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	for start := 0; start < len(keys); start += batchChunkSize {
 		end := start + batchChunkSize
 		if end > len(keys) {
 			end = len(keys)
 		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
 		where, args := markKeysSQL(keys[start:end])
 		if _, err := tx.Exec(`UPDATE assets SET last_change_type=? WHERE project_id=? AND (`+where+`)`,
 			append([]any{ct, projectID}, args...)...); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
-// MarkAssetsRemovedBatch 批量标记资产下线（事务分批，替代逐条 UPDATE）。
+// MarkAssetsRemovedBatch 批量标记资产下线（v6.7.0：分片事务提交，每片 200 键）。
 func (s *Store) MarkAssetsRemovedBatch(projectID string, keys []model.AssetKey) error {
-	if len(keys) == 0 {
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	now := fmtTime(time.Now())
 	for start := 0; start < len(keys); start += batchChunkSize {
 		end := start + batchChunkSize
 		if end > len(keys) {
 			end = len(keys)
 		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
 		where, args := markKeysSQL(keys[start:end])
 		if _, err := tx.Exec(`UPDATE assets SET removed_at=?, last_change_type='removed' WHERE project_id=? AND removed_at IS NULL AND (`+where+`)`,
 			append([]any{now, projectID}, args...)...); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UpdateAssetTagsNote 更新资产的人工标签与备注（tags 逗号分隔；扫描 upsert 不覆盖这两列）。
@@ -671,6 +716,35 @@ func (s *Store) ListProjectRoots(projectID string) (*ProjectRoots, error) {
 	return out, rows.Err()
 }
 
+// ListProjectHostLabels 项目历史子域的首段标签去重列表（v6.9.0 子域变异用）。
+// 取 host 首段（如 oa.dev.example.com → oa），上限 500 行 / 去重后 50 个。
+func (s *Store) ListProjectHostLabels(projectID string) []string {
+	rows, err := s.db.Query(`SELECT DISTINCT host FROM assets WHERE project_id=? AND host<>'' LIMIT 500`, projectID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	var out []string
+	for rows.Next() {
+		var h string
+		if rows.Scan(&h) != nil {
+			continue
+		}
+		parts := strings.SplitN(h, ".", 2)
+		label := strings.ToLower(strings.TrimSpace(parts[0]))
+		if label == "" || len(label) > 30 || seen[label] || strings.Contains(label, "_") {
+			continue
+		}
+		seen[label] = true
+		out = append(out, label)
+		if len(out) >= 50 {
+			break
+		}
+	}
+	return out
+}
+
 // ListAssetTags 项目内全部已使用的标签（去重排序）。
 func (s *Store) ListAssetTags(projectID string) ([]string, error) {
 	rows, err := s.db.Query(`SELECT tags FROM assets WHERE project_id=? AND tags<>''`, projectID)
@@ -695,4 +769,35 @@ func (s *Store) ListAssetTags(projectID string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, rows.Err()
+}
+// ListAssetsByIcon 按favicon hash 过滤项目资产（v6.10.0 同图标聚类）。
+// extra 以 JSON 存储，用 LIKE 匹配 favicon 键值；返回明细行（域名聚合前端处理）。
+func (s *Store) ListAssetsByIcon(projectID, iconHash string, limit int) ([]*model.Asset, int, error) {
+	if iconHash == "" {
+		return nil, 0, ErrNotFound
+	}
+	pattern := `%"favicon":"` + likeEscape(iconHash) + `"%`
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets WHERE project_id=? AND extra LIKE ?`,
+		projectID, pattern).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`SELECT `+assetCols+` FROM assets WHERE project_id=? AND extra LIKE ? ORDER BY host, port LIMIT ?`,
+		projectID, pattern, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []*model.Asset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, a)
+	}
+	return out, total, rows.Err()
 }

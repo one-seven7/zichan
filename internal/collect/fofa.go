@@ -74,17 +74,69 @@ func (f *FOFACollector) Collect(ctx context.Context, proj *model.Project, tgt *T
 	return assets, nil
 }
 
+// IconQuery FOFA icon_hash 反查：按 favicon hash 检索全网同图标资产（发现主站
+// 资产之外的旁站/关联站）。fields 与 Collect 一致，产物由调用方补 ProjectID/Root/Source。
+func (f *FOFACollector) IconQuery(ctx context.Context, hash string, size int) ([]*model.Asset, error) {
+	if f.Key == "" {
+		return nil, fmt.Errorf("未配置 FOFA key")
+	}
+	if hash == "" {
+		return nil, nil
+	}
+	query := fmt.Sprintf(`icon_hash="%s"`, hash)
+	return f.search(ctx, query, "host,ip,port,protocol,title,server", size)
+}
+
+// IPReverse FOFA ip= 旁站反查：检索该 IP 上的全部站点（含不相关域名）。
+// 产物由调用方补 ProjectID/Root/Source。
+func (f *FOFACollector) IPReverse(ctx context.Context, ip string, size int) ([]*model.Asset, error) {
+	if f.Key == "" {
+		return nil, fmt.Errorf("未配置 FOFA key")
+	}
+	if ip == "" {
+		return nil, nil
+	}
+	query := fmt.Sprintf(`ip="%s"`, ip)
+	return f.search(ctx, query, "host,ip,port,protocol,title,server", size)
+}
+
 // search 调用 FOFA API。
 // 认证：配置了 Email 时按旧版 base64(email:key)，否则按新版 base64(key)。
+// v6.7.1：分页拉全量——原先单页最多 size 条封顶，大目标资产被截断；
+// 每页 500 条、最多 4 页（2000 条上限保护 API 配额），返回数不足一页即提前收敛。
 func (f *FOFACollector) search(ctx context.Context, query, fields string, size int) ([]*model.Asset, error) {
+	const pageSize = 500
+	const maxPages = 4
+	if size <= 0 || size > pageSize*maxPages {
+		size = pageSize * maxPages
+	}
+	var all []*model.Asset
+	for page := 1; page <= maxPages; page++ {
+		rows, err := f.searchPage(ctx, query, fields, pageSize, page)
+		if err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			break // 后续页失败：保留已拉取的结果
+		}
+		all = append(all, rows...)
+		if len(rows) < pageSize || len(all) >= size {
+			break
+		}
+	}
+	return all, nil
+}
+
+// searchPage 拉取单页结果。
+func (f *FOFACollector) searchPage(ctx context.Context, query, fields string, size, page int) ([]*model.Asset, error) {
 	qbase64 := base64.StdEncoding.EncodeToString([]byte(query))
 	auth := f.Key
 	if f.Email != "" {
 		auth = f.Email + ":" + f.Key
 	}
 	ub64 := base64.StdEncoding.EncodeToString([]byte(auth))
-	u := fmt.Sprintf("%s?key=%s&qbase64=%s&fields=%s&size=%d",
-		fofaAPI, url.QueryEscape(ub64), qbase64, fields, size)
+	u := fmt.Sprintf("%s?key=%s&qbase64=%s&fields=%s&size=%d&page=%d",
+		fofaAPI, url.QueryEscape(ub64), qbase64, fields, size, page)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

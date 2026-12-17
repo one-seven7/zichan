@@ -25,6 +25,7 @@ import (
 const (
 	dnsTypeA     = 1
 	dnsTypeCNAME = 5
+	dnsTypeAAAA  = 28 // v6.7.1：IPv6 地址记录
 )
 
 // dnsQueryTimeout 单次 UDP 查询超时（比系统解析器默认的 5 秒更快失败）。
@@ -180,6 +181,8 @@ func parseDNSAnswer(msg []byte) (dnsAnswer, error) {
 		off += rdl
 		switch {
 		case rt == dnsTypeA && rdl == 4:
+			ans.IPs = append(ans.IPs, net.IP(rd).String())
+		case rt == dnsTypeAAAA && rdl == 16: // v6.7.1：AAAA 记录
 			ans.IPs = append(ans.IPs, net.IP(rd).String())
 		case rt == dnsTypeCNAME && ans.CNAME == "":
 			// CNAME 的 RDATA 是（可能压缩的）域名，从 rdata 起点读取。
