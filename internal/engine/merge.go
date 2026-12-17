@@ -40,6 +40,33 @@ func mergeAsset(dst, src *model.Asset) *model.Asset {
 	if dst.Service == "" {
 		dst.Service = src.Service
 	}
+	// v6.10.0 修复：增强字段同样取非空优先——端口扫描行先到时，httpx 行携带的
+	// BodyHash/Tech/敏感信息/暴露面/证书/指纹/截图此前被整体丢弃（Tech/Leaks
+	// 自 v6/v6.7 起一直在静默丢失，冒烟测试抓出）。
+	if dst.BodyHash == "" {
+		dst.BodyHash = src.BodyHash
+	}
+	if dst.Tech == "" {
+		dst.Tech = src.Tech
+	}
+	if dst.Leaks == "" {
+		dst.Leaks = src.Leaks
+	}
+	if dst.Exposure == "" {
+		dst.Exposure = src.Exposure
+	}
+	if dst.TLSIssuer == "" {
+		dst.TLSIssuer = src.TLSIssuer
+	}
+	if dst.TLSNotAfter == nil && src.TLSNotAfter != nil {
+		dst.TLSNotAfter = src.TLSNotAfter
+	}
+	if dst.Fingerprint == "" {
+		dst.Fingerprint = src.Fingerprint
+	}
+	if dst.Screenshot == "" {
+		dst.Screenshot = src.Screenshot
+	}
 	if dst.Source == "" {
 		dst.Source = src.Source
 	} else if src.Source != "" && !strings.Contains(dst.Source, src.Source) {

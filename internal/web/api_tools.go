@@ -34,6 +34,9 @@ var verifyCredKeys = map[string][]string{
 	"chinaz_key":        {"chinaz_key"},
 	"intelx_key":        {"intelx_key"},
 	"urlscan_key":       {"urlscan_key"},
+	"securitytrails_key": {"securitytrails_key"},
+	"github_token":      {"github_token"},
+	"virustotal_key":    {"virustotal_key"},
 }
 
 // toolStatusItem 单个工具的前端展示状态。

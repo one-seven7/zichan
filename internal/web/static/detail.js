@@ -68,11 +68,13 @@ function tagsCell(a, isAgg) {
 
 async function renderDetail(id, q, root) {
   const seq = renderSeq; // v6.6.1：快速切路由时旧响应不覆盖新视图
-  const params = new URLSearchParams({ limit: '500' });
+  const page = detail.page || 1;
+  const params = new URLSearchParams({ limit: '500', offset: String((page - 1) * 500) });
   if (q) params.set('q', q);
   if (root) params.set('root', root);
   if (detail.tag) params.set('tag', detail.tag);
   if (detail.showRemoved) params.set('active', '0');
+  if (detail.iconHash) params.set('icon', detail.iconHash);
   const agg = detail.view === 'agg';
   if (agg) params.set('agg', '1');
   const [p, assets, runs, rootsData] = await Promise.all([
@@ -130,6 +132,7 @@ async function renderDetail(id, q, root) {
       <td>${joinSlice(a.ports, 6, ',')}</td>
       <td>${joinSlice(a.services, 3)}</td>
       <td class="wrap" style="max-width:220px" title="${esc((a.titles || []).join(' | '))}">${titleClip(a.titles)}</td>
+      <td class="clip" title="${esc(a.tech || '')}">${esc((a.tech || '').slice(0, 40)) || '-'}</td>
       <td class="clip" title="${esc(a.fingerprint || '')}">${esc((a.fingerprint || '').slice(0, 40)) || '-'}</td>
       <td>${tagsCell(a, true)}</td>
       <td title="${a.status_code || '-'}">${a.status_code || '-'}</td>
@@ -147,6 +150,7 @@ async function renderDetail(id, q, root) {
       <td>${a.port || '-'}</td>
       <td>${esc(a.service) || '-'}</td>
       <td class="wrap" style="max-width:220px" title="${esc(a.title)}">${titleClip([a.title])}</td>
+      <td class="clip" title="${esc(a.tech || '')}">${esc((a.tech || '').slice(0, 40)) || '-'}</td>
       <td class="clip" title="${esc(a.fingerprint || '')}">${esc((a.fingerprint || '').slice(0, 40)) || '-'}</td>
       <td>${tagsCell(a, false)}</td>
       <td title="${a.status_code || '-'}">${a.status_code || '-'}</td>
@@ -157,12 +161,12 @@ async function renderDetail(id, q, root) {
       <td>${changeTag(a.last_change_type)}</td>
     </tr>`).join('');
   }
-  const head = '<tr><th class="col-host">域名/Host</th><th class="col-ip">IP</th><th class="col-port">端口</th><th style="width:6%">服务</th><th style="width:11%">标题</th><th style="width:9%">指纹</th><th style="width:8%" title="标签/备注">标签/备注</th><th style="width:4%" title="HTTP 状态码">状态码</th><th style="width:4%" title="CDN">CDN</th><th style="width:7%" title="首次发现来源">来源</th><th class="col-time" title="首次发现时间">首次发现</th><th class="col-time" title="最后在线时间">最后在线</th><th style="width:4%" title="在线状态">状态</th><th style="width:4%" title="最近变动">变动</th></tr>';
+  const head = '<tr><th class="col-host">域名/Host</th><th class="col-ip">IP</th><th class="col-port">端口</th><th style="width:6%">服务</th><th style="width:10%">标题</th><th style="width:8%" title="技术栈指纹（框架/CMS/中间件）">技术栈</th><th style="width:8%" title="服务指纹">指纹</th><th style="width:7%" title="标签/备注">标签/备注</th><th style="width:4%" title="HTTP 状态码">状态码</th><th style="width:4%" title="CDN">CDN</th><th style="width:6%" title="首次发现来源">来源</th><th class="col-time" title="首次发现时间">首次发现</th><th class="col-time" title="最后在线时间">最后在线</th><th style="width:4%" title="在线状态">状态</th><th style="width:4%" title="最近变动">变动</th></tr>';
   app.innerHTML = `
   <div class="toolbar"><a class="btn small" href="#/projects">← 返回</a><h2 style="margin:0">${esc(p.name)}</h2>
     ${statusTag(p.status)}<span class="muted mono">${esc(p.targets_raw)}</span><span class="muted">${assets.total} 条${agg ? ` / 聚合 ${items.length} 行` : ''}</span>
     <span style="flex:1"></span>
-    <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter')reloadDetail('${id}')">
+    <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter'){detail.page=1;reloadDetail('${id}')">
     <select id="rootSel" onchange="reloadDetail('${id}')"><option value="">全部目标</option>
       ${rootOpts.map(([v, label]) => `<option value="${esc(v)}" ${v === root ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
     <select id="tagSel" onchange="filterByTag('${id}')"><option value="">全部标签</option>
@@ -173,11 +177,15 @@ async function renderDetail(id, q, root) {
     <button class="btn small primary" onclick="triggerScan('${id}')">重新扫描</button>
     <button class="btn small" onclick="showImportForm('${id}')">批量导入</button>
     <button class="btn small" onclick="exportProject('${id}','')">导出明细</button>
-    <button class="btn small" onclick="exportProject('${id}','domains')">导出仅域名</button></div>
+    <button class="btn small" onclick="exportProject('${id}','domains')">导出仅域名</button>
+    ${assets.total > 500 ? `<span class="muted">第 ${page} 页 / 共 ${Math.ceil(assets.total / 500)} 页</span>
+    <button class="btn small" onclick="pageAssets(${page - 1})" ${page <= 1 ? 'disabled' : ''}>上一页</button>
+    <button class="btn small" onclick="pageAssets(${page + 1})" ${page * 500 >= assets.total ? 'disabled' : ''}>下一页</button>` : ''}
+    </div>
   ${progressHTML}
   <div class="panel" style="padding:0"><table>
     ${head}
-    ${rows || '<tr><td colspan="14" class="empty">暂无资产，先执行一次扫描</td></tr>'}
+    ${rows || '<tr><td colspan="15" class="empty">暂无资产，先执行一次扫描</td></tr>'}
   </table></div>
   <div class="panel"><h3>扫描记录</h3>
     ${runs.length ? `<table><tr><th>#</th><th>状态</th><th>开始</th><th>结束</th><th>进度</th><th>总数</th><th>新增</th><th>移除</th><th>变更</th><th>信息</th></tr>
@@ -256,6 +264,15 @@ function reloadDetail(id) {
   const root = $('#rootSel') ? $('#rootSel').value : '';
   renderDetail(id, q, root).catch((e) => toast(e.message, true));
 }
+
+/* pageAssets 资产列表翻页（v6.7.1：500 条一页，筛选变化时重置回第 1 页）。 */
+function pageAssets(p) {
+  if (p < 1) return;
+  detail.page = p;
+  reloadDetail(detail.id);
+}
+
+function resetAssetPage() { detail.page = 1; }
 
 function toggleRemoved(id) {
   detail.showRemoved = !detail.showRemoved;
@@ -344,6 +361,17 @@ function renderHostDetail(host, d) {
   const tags = [...new Set(rows.flatMap((x) => (x.tags || '').split(',')).map((s) => s.trim()).filter(Boolean))];
   const notes = uniq((x) => x.note);
   const leaks = [...new Set(rows.flatMap((x) => (x.leaks || '').split(',')).map((s) => s.trim()).filter(Boolean))];
+  // v6.7.0 新增汇总项：技术栈 / TLS 证书 / 暴露面 / favicon hash
+  const techs = [...new Set(rows.flatMap((x) => (x.tech || '').split(',')).map((s) => s.trim()).filter(Boolean))];
+  const tlsIssuers = [...new Set(rows.map((x) => x.tls_issuer || '').filter(Boolean))];
+  const tlsNA = rows.map((x) => x.tls_not_after || '').filter(Boolean).sort().pop() || '';
+  const tlsSoon = tlsNA && (new Date(tlsNA).getTime() - Date.now()) < 30 * 86400 * 1000;
+  const exposures = rows.flatMap((x) => { try { return JSON.parse(x.exposure || '[]'); } catch { return []; } });
+  const favicons = [...new Set(rows.flatMap((x) => { const e = (() => { try { return JSON.parse(x.extra || '{}'); } catch { return {}; } })(); return e.favicon ? [String(e.favicon)] : []; }))];
+  // v6.7.1：根域 DNS 记录（MX/NS/TXT）与 WHOIS（挂在根域资产的 extra.dns 上）
+  const dnsRec = (() => { const r0 = rows.find((x) => x.host === host && x.port === 0); if (!r0) return null; try { return JSON.parse(r0.extra || '{}').dns || null; } catch { return null; } })();
+  const apiPaths = rows.flatMap((x) => { const e = (() => { try { return JSON.parse(x.extra || '{}'); } catch { return {}; } })(); return Array.isArray(e.api_paths) ? [e.api_paths] : []; })[0] || [];
+  const whois = dnsRec && dnsRec.whois || null;
   const alive = rows.some((x) => !x.removed_at);
   const removedN = rows.filter((x) => x.removed_at).length;
   const cdn = rows.some((x) => x.cdn);
@@ -392,6 +420,17 @@ function renderHostDetail(host, d) {
         ${detailKV('标签', tags.map((t) => `<span class="tag cdn">${esc(t)}</span>`).join(' ') || '-')}
         ${detailKV('备注', notes.map(esc).join('<br>') || '-')}
         ${detailKV('敏感信息', leaks.map(esc).join('<br>') || '-')}
+        ${detailKV('技术栈', techs.map((t) => `<span class="tag cdn">${esc(t)}</span>`).join(' ') || '-')}
+        ${detailKV('TLS 颁发者', tlsIssuers.map(esc).join('<br>') || '-')}
+        ${detailKV('证书有效期', tlsNA ? `<span ${tlsSoon ? 'style="color:var(--red)"' : ''}>${fmtTime(tlsNA)}${tlsSoon ? '（30 天内到期）' : ''}</span>` : '-')}
+        ${detailKV('高危暴露面', exposures.map((x) => `<span class="tag removed" title="${esc(x.path || '')}">${esc(x.note || x.path)}</span>`).join(' ') || '-')}
+        ${detailKV('Favicon Hash', favicons.map((h) => '<a class="link" style="cursor:pointer" data-act="icon-filter" data-arg-name="' + esc(h) + '">' + esc(h) + '</a>').join('<br>') || '-')}
+        ${dnsRec ? detailKV('MX 记录', (dnsRec.mx || []).map(esc).join('<br>') || '-') : ''}
+        ${dnsRec ? detailKV('NS 记录', (dnsRec.ns || []).map(esc).join(', ') || '-') : ''}
+        ${dnsRec ? detailKV('TXT 记录', (dnsRec.txt || []).map(esc).join('<br>') || '-') : ''}
+        ${dnsRec && dnsRec.history_ips ? detailKV('历史解析 IP', dnsRec.history_ips.map(esc).join(', ')) : ''}
+        ${apiPaths.length ? detailKV('Swagger API 路径（' + apiPaths.length + '）', apiPaths.slice(0, 15).map(esc).join('<br>') + (apiPaths.length > 15 ? '<br>…' : '')) : ''}
+        ${whois ? detailKV('WHOIS', [whois.registrar ? '注册商: ' + esc(whois.registrar) : '', whois.expiry ? '到期: ' + esc(whois.expiry) : '', whois.status ? '状态: ' + esc(whois.status) : ''].filter(Boolean).join(' · ') || '-') : ''}
         ${detailKV('首次发现', fmtTime(firstSeen))}
         ${detailKV('最后在线', fmtTime(lastSeen))}
       </div>

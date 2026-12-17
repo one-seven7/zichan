@@ -56,6 +56,12 @@ async function showProjectForm(id) {
   <div class="modal-mask" onclick="if(event.target===this)closeModal()">
     <div class="modal">
       <h3>${id ? '编辑项目' : '新建项目'}</h3>
+      <div class="field"><label>扫描模板（一键预选采集源，勾选后仍可自由增减）</label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn small" onclick="applyTpl('fast')">⚡ 快速</button>
+          <button type="button" class="btn small" onclick="applyTpl('std')">📋 标准</button>
+          <button type="button" class="btn small" onclick="applyTpl('deep')">🔍 深度</button>
+        </div></div>
       <form onsubmit="return saveProject(event,'${id || ''}')">
         <div class="field"><label>项目名称 *</label><input name="name" required value="${esc(p.name)}"></div>
         <div class="field"><label>备注</label><input name="remark" value="${esc(p.remark)}"></div>
@@ -74,6 +80,19 @@ async function showProjectForm(id) {
 }
 
 function closeModal() { const m = $('#modal'); if (m) m.innerHTML = ''; }
+
+/* applyTpl 扫描模板（v6.7.1）：一键预选采集源复选框。
+   快速=resolve+portscan+httpx；标准=+subfinder+crtsh；深度=全源（测绘类除外）。 */
+function applyTpl(kind) {
+  const sets = {
+    fast: ['resolve', 'portscan', 'httpx'],
+    std: ['subfinder', 'crtsh', 'resolve', 'portscan', 'httpx'],
+    deep: ['subfinder', 'crtsh', 'certspotter', 'chinaz', 'intelx', 'urlscan', 'dnsbrute', 'resolve', 'portscan', 'naabu', 'nmap', 'httpx', 'oneforall'],
+  };
+  const want = sets[kind] || [];
+  document.querySelectorAll('input[name=src]').forEach((i) => { i.checked = want.includes(i.value); });
+  toast('已应用模板：' + { fast: '快速', std: '标准', deep: '深度' }[kind]);
+}
 
 /* ---------- 批量导入手工资产 ---------- */
 

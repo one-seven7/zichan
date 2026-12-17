@@ -17,6 +17,7 @@ type diffResult struct {
 	Added   int
 	Removed int
 	Changed int
+	Events  int // v6.7.1：本轮实际落库事件数（含 sensitive/exposure，仪表盘/工作台统计口径）
 }
 
 // maxEventsPerRun 单次扫描事件落库上限，防止刷屏。
@@ -108,6 +109,19 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 		if a.Leaks != "" && old.Leaks == "" && !reactivated {
 			putEvent("sensitive", a, "敏感信息泄露 "+displayKey(a)+": "+leakSummary(a.Leaks))
 		}
+		// v6.7.0 暴露面：新命中（旧记录无而本轮有）单独记一条事件。
+		if a.Exposure != "" && old.Exposure == "" && !reactivated {
+			putEvent("exposure", a, "高危暴露面 "+displayKey(a)+": "+exposureSummary(a.Exposure))
+		}
+		// v6.10.0 内容篡改监控：结构字段（标题/Server/状态码/CDN）全部未变而响应体
+		// hash 变化 → 记 content_changed 事件（不计入 changed 统计；30 天内同资产
+		// 去重，动态页面首轮误报后不再刷屏）。
+		if !changed && !reactivated && old.BodyHash != "" && a.BodyHash != "" && old.BodyHash != a.BodyHash {
+			akey := a.Host + "|" + a.IP + "|" + itoa(a.Port)
+			if !p.Store.HasRecentEvent(proj.ID, "content_changed", akey, 30) {
+				putEvent("content_changed", a, "页面内容变化 "+displayKey(a)+"（结构指纹未变，响应体 hash 已变更，如非预期请核查页面）")
+			}
+		}
 	}
 	// 批量入库（单事务）。
 	if _, err := p.Store.UpsertAssetsBatch(toUpsert); err != nil {
@@ -178,10 +192,90 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	if emptyRound {
 		msg += "（本轮采集为空，疑似源/网络异常，已跳过下线对比）"
 	}
+	// v6.7.1：Events 记录截断后的实际落库数（sensitive/exposure 一并计入统计口径）。
+	res.Events = len(events)
+	// v6.9.0 到期告警：TLS 证书 / 域名 WHOIS 临期（<30 天）记事件（30 天内同资产去重）。
+	p.emitExpiryEvents(proj, all)
 	if err := p.Store.FinishRun(runID, "done", msg, res.Total, res.Added, res.Removed, res.Changed); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+// emitExpiryEvents 扫描入库后检查 TLS 证书与域名 WHOIS 临期（<30 天），
+// 记 tls_expiry / domain_expiry 事件（30 天内同项目同资产键去重，避免每轮刷屏）。
+func (p *Pipeline) emitExpiryEvents(proj *model.Project, all []*model.Asset) {
+	for _, a := range all {
+		host := a.Host
+		if host == "" {
+			host = a.IP
+		}
+		key := host + "|" + itoa(a.Port)
+		// TLS 证书临期
+		if a.TLSNotAfter != nil {
+			days := int(time.Until(*a.TLSNotAfter).Hours() / 24)
+			if days >= 0 && days < 30 && !p.Store.HasRecentEvent(proj.ID, "tls_expiry", key, 30) {
+				detail := fmt.Sprintf("TLS 证书将于 %d 天后到期（%s）: %s", days, a.TLSNotAfter.Format("2006-01-02"), displayKey(a))
+				_ = p.Store.InsertEvent(&model.AssetEvent{ProjectID: proj.ID, Type: "tls_expiry", AssetKey: key, Host: a.Host, IP: a.IP, Port: a.Port, Detail: detail})
+				notify.Publish(notify.KindEvent, proj.Name, "⚠️ "+detail)
+			}
+		}
+		// 域名 WHOIS 到期临期（extra.dns.whois.expiry，仅根域行）
+		if a.Port == 0 && a.Host != "" {
+			if expStr := whoisExpiryFromExtra(a.Extra); expStr != "" {
+				if exp, err := time.Parse("2006-01-02", expStr); err == nil {
+					days := int(time.Until(exp).Hours() / 24)
+					if days >= 0 && days < 30 && !p.Store.HasRecentEvent(proj.ID, "domain_expiry", a.Host, 30) {
+						detail := fmt.Sprintf("域名将于 %d 天后到期（%s）: %s", days, expStr, a.Host)
+						_ = p.Store.InsertEvent(&model.AssetEvent{ProjectID: proj.ID, Type: "domain_expiry", AssetKey: a.Host, Host: a.Host, IP: "", Port: 0, Detail: detail})
+						notify.Publish(notify.KindEvent, proj.Name, "⚠️ "+detail)
+					}
+				}
+			}
+		}
+	}
+}
+
+// whoisExpiryFromExtra 从资产 extra（JSON）读取 dns.whois.expiry。
+func whoisExpiryFromExtra(extra string) string {
+	if extra == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(extra), &m) != nil {
+		return ""
+	}
+	dns, ok := m["dns"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	wi, ok := dns["whois"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	v, _ := wi["expiry"].(string)
+	return v
+}
+
+// exposureSummary 从暴露面 JSON 提取简短摘要（首条 note，最多 80 字符）。
+func exposureSummary(exposureJSON string) string {
+	type hit struct {
+		Path string `json:"path"`
+		Note string `json:"note"`
+	}
+	var items []hit
+	if json.Unmarshal([]byte(exposureJSON), &items) != nil || len(items) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		names = append(names, it.Note+"("+it.Path+")")
+	}
+	s := strings.Join(names, ", ")
+	if len(s) > 80 {
+		s = s[:80] + "…"
+	}
+	return s
 }
 
 // leakSummary 从泄露 JSON 提取简短摘要（首条规则名，最多 80 字符）。
@@ -276,6 +370,8 @@ func eventLabel(t string) string {
 		return "✅ 上线"
 	case "sensitive":
 		return "⚠️ 敏感信息"
+	case "exposure":
+		return "🚨 暴露面"
 	}
 	return t
 }

@@ -25,6 +25,9 @@ func init() {
 	Register(&CensysCollector{})
 	Register(&ShodanCollector{})
 	Register(&OneForAllCollector{})
+	Register(&SecurityTrailsCollector{})
+	Register(&GitHubCollector{})
+	Register(&VirusTotalCollector{})
 }
 
 // jsonUnmarshal 简化 json.Unmarshal 调用。

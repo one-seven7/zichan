@@ -43,6 +43,9 @@ var platformVerifiers = map[string]struct {
 	"chinaz_key":        {"站长之家 chinaz", checkChinaz},
 	"intelx_key":        {"Intelligence X", checkIntelX},
 	"urlscan_key":       {"urlscan.io", checkURLScan},
+	"securitytrails_key": {"SecurityTrails", checkSecurityTrails},
+	"github_token":      {"GitHub", checkGitHub},
+	"virustotal_key":    {"VirusTotal", checkVirusTotal},
 }
 
 // SupportKeyCheck 该平台是否支持 key 验证。
@@ -418,6 +421,101 @@ func checkURLScan(ctx context.Context, vals map[string]string) (bool, string, er
 	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，key 无效", code), nil
+	}
+	return false, fmt.Sprintf("HTTP %d", code), nil
+}
+
+// checkSecurityTrails SecurityTrails：GET /v1/account/usage（账户用量，不耗查询配额）。
+func checkSecurityTrails(ctx context.Context, vals map[string]string) (bool, string, error) {
+	key := strings.TrimSpace(vals["securitytrails_key"])
+	if key == "" {
+		return false, "未填写 key", nil
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.securitytrails.com/v1/account/usage", nil)
+	req.Header.Set("APIKEY", key)
+	req.Header.Set("Accept", "application/json")
+	code, body, err := httpJSON(ctx, req)
+	if err != nil {
+		return false, "", err
+	}
+	var ur struct {
+		Allowed int `json:"allowed_monthly_usage"`
+		Used    int `json:"monthly_usage"`
+	}
+	if err := json.Unmarshal(body, &ur); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
+	if code == 401 || code == 403 {
+		return false, fmt.Sprintf("HTTP %d，key 无效", code), nil
+	}
+	if code == 200 {
+		return true, fmt.Sprintf("验证通过（本月已用 %d / 额度 %d）", ur.Used, ur.Allowed), nil
+	}
+	return false, fmt.Sprintf("HTTP %d", code), nil
+}
+
+// checkGitHub GitHub：GET /user（token 身份校验，不消耗搜索配额）。
+func checkGitHub(ctx context.Context, vals map[string]string) (bool, string, error) {
+	tok := strings.TrimSpace(vals["github_token"])
+	if tok == "" {
+		return false, "未填写 token", nil
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	code, body, err := httpJSON(ctx, req)
+	if err != nil {
+		return false, "", err
+	}
+	var ur struct {
+		Login string `json:"login"`
+	}
+	if err := json.Unmarshal(body, &ur); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
+	if code == 401 {
+		return false, "token 无效或已过期", nil
+	}
+	if code == 200 && ur.Login != "" {
+		return true, "验证通过（账户 " + ur.Login + "）", nil
+	}
+	return false, fmt.Sprintf("HTTP %d", code), nil
+}
+
+// checkVirusTotal VirusTotal：GET /users/{self}/overall_quotas（配额校验，不耗扫描额度）。
+func checkVirusTotal(ctx context.Context, vals map[string]string) (bool, string, error) {
+	key := strings.TrimSpace(vals["virustotal_key"])
+	if key == "" {
+		return false, "未填写 key", nil
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.virustotal.com/api/v3/users/{self}/overall_quotas", nil)
+	req.Header.Set("x-apikey", key)
+	req.Header.Set("Accept", "application/json")
+	code, body, err := httpJSON(ctx, req)
+	if err != nil {
+		return false, "", err
+	}
+	var qr struct {
+		Data struct {
+			Attributes struct {
+				Quotas struct {
+					ApiRequestsHourly struct {
+						Used    int `json:"used"`
+						Allowed int `json:"allowed"`
+					} `json:"api_requests_hourly"`
+				} `json:"quotas"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &qr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
+	if code == 401 || code == 403 {
+		return false, fmt.Sprintf("HTTP %d，key 无效", code), nil
+	}
+	if code == 200 {
+		q := qr.Data.Attributes.Quotas.ApiRequestsHourly
+		return true, fmt.Sprintf("验证通过（本小时已用 %d / 额度 %d）", q.Used, q.Allowed), nil
 	}
 	return false, fmt.Sprintf("HTTP %d", code), nil
 }

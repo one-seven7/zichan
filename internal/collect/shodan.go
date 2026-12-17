@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -116,4 +117,50 @@ func (c *ShodanCollector) search(ctx context.Context, query string) ([]*model.As
 		assets = append(assets, a)
 	}
 	return assets, nil
+}
+// IPQuery Shodan IP 反查（v6.12.0）：/api/shodan/host/{ip} 直接查询主机全部
+// 开放端口与服务（需付费 key）。产物由调用方补 ProjectID/Root/Source。
+func (s *ShodanCollector) IPQuery(ctx context.Context, ip string, size int) ([]*model.Asset, error) {
+	if s.Key == "" {
+		return nil, fmt.Errorf("未配置 shodan_key")
+	}
+	if ip == "" {
+		return nil, nil
+	}
+	u := "https://api.shodan.io/api/shodan/host/" + ip + "?key=" + s.Key
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncStr(string(body), 120))
+	}
+	var hr struct {
+		Hostnames []string `json:"hostnames"`
+		Ports     []int    `json:"ports"`
+		Data      []struct {
+			Port      int    `json:"port"`
+			Transport string `json:"transport"`
+			Product   string `json:"product"`
+			Title     string `json:"title"`
+			Hostnames []string `json:"hostnames"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &hr) != nil {
+		return nil, fmt.Errorf("解析响应失败")
+	}
+	var out []*model.Asset
+	for _, d := range hr.Data {
+		host := ""
+		if len(d.Hostnames) > 0 {
+			host = SanitizeHost(d.Hostnames[0])
+		}
+		out = append(out, &model.Asset{Host: host, IP: ip, Port: d.Port,
+			Service: ServiceName(d.Port), Title: d.Title, Source: SrcShodan})
+	}
+	return out, nil
 }

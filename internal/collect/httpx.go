@@ -2,6 +2,7 @@ package collect
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/tls"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,9 +27,44 @@ import (
 	"zichan/internal/model"
 )
 
-// HTTPProbeCollector HTTP(S) 探测采集器：标题 / Server / 状态码。
-// 优先调用外部 httpx（-json 模式），未安装时使用内置探测。
-type HTTPProbeCollector struct{}
+// jsHostRe 域名形态 token（从响应体提取同根域候选用）。
+var jsHostRe = regexp.MustCompile(`(?i)[a-z0-9][a-z0-9._-]{0,100}\.[a-z]{2,24}`)
+
+// ExtractHostsFromHTML 从响应体提取同根域域名候选（script/链接/接口路径中的域名）。
+// 过滤：必须以 .root 或等于 root 结尾、排除 IP 形态、每页上限 50。可传多个 root
+//（同目标多根域时全部保留）。
+func ExtractHostsFromHTML(body []byte, roots ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range jsHostRe.FindAllString(string(body), -1) {
+		h := strings.ToLower(strings.TrimSuffix(m, "."))
+		if seen[h] {
+			continue
+		}
+		ok := false
+		for _, root := range roots {
+			if root != "" && (h == root || strings.HasSuffix(h, "."+root)) {
+				ok = true
+				break
+		}
+		}
+		if !ok {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+		if len(out) >= 50 {
+			return out
+		}
+	}
+	return out
+}
+
+// HTTPProbeCollector HTTP(S) 探测采集器：标题 / Server / 状态码 / 技术栈 /
+// favicon hash / JS 域名候选。优先调用外部 httpx（-json 模式），未安装时内置探测。
+type HTTPProbeCollector struct {
+	jsHosts []string // 本轮探测从页面提取的同根域候选（scanTarget 用于二次解析）
+}
 
 // Name 实现 Collector。
 func (h *HTTPProbeCollector) Name() string { return SrcHTTPProbe }
@@ -111,7 +148,8 @@ func (p Probe) URL() string {
 	return p.Scheme + "://" + host + ":" + strconv.Itoa(p.Port)
 }
 
-// runBuiltIn 内置 HTTP 探测。
+// runBuiltIn 内置 HTTP 探测（v6.7.0：单次请求同时产出 标题/Server/技术栈/
+// favicon hash/JS 域名候选——响应体只读一次，favicon 另发一次短超时请求）。
 func (h *HTTPProbeCollector) runBuiltIn(ctx context.Context, proj *model.Project, tgt *Target, opt Options) ([]*model.Asset, error) {
 	client := &http.Client{
 		Timeout: opt.HTTPTimeout,
@@ -127,6 +165,8 @@ func (h *HTTPProbeCollector) runBuiltIn(ctx context.Context, proj *model.Project
 	}
 	var mu sync.Mutex
 	var assets []*model.Asset
+	jsHosts := map[string]bool{} // JS 提取的域名候选（目标级，供 resolve）
+	fc := faviconClient(minDurCollect(opt.HTTPTimeout, 5*time.Second)) // 每轮复用同一 client（连接池）
 	sem := make(chan struct{}, maxInt(1, opt.HTTPConcurrency))
 	var wg sync.WaitGroup
 	for _, p := range tgt.Probes {
@@ -141,7 +181,7 @@ func (h *HTTPProbeCollector) runBuiltIn(ctx context.Context, proj *model.Project
 		go func(pr Probe) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if a := probeOne(ctx, client, pr, proj.ID, tgt.Root); a != nil {
+			if a := probeOne(ctx, client, fc, pr, proj.ID, tgt.Root, opt, jsHosts); a != nil {
 				mu.Lock()
 				assets = append(assets, a)
 				mu.Unlock()
@@ -149,12 +189,26 @@ func (h *HTTPProbeCollector) runBuiltIn(ctx context.Context, proj *model.Project
 		}(p)
 	}
 	wg.Wait()
+	h.jsHosts = setKeysCollect(jsHosts)
+	if len(h.jsHosts) > 0 {
+		opt.Logf("[httpx] %s 从页面 JS/链接提取到 %d 个同根域候选", tgt.Root, len(h.jsHosts))
+	}
 	opt.Logf("[httpx] %s 探测完成，存活 %d/%d", tgt.Root, len(assets), len(tgt.Probes))
 	return assets, nil
 }
 
-// probeOne 探测单个端点，失败返回 nil。
-func probeOne(ctx context.Context, client *http.Client, pr Probe, projID, root string) *model.Asset {
+// setKeysCollect map→slice。
+func setKeysCollect(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// probeOne 探测单个端点，失败返回 nil。v6.7.0：响应体读一次（≤128KB），同一次
+// 数据上派生 标题/技术栈/JS 域名候选；favicon 另发一次 /favicon.ico 短请求。
+func probeOne(ctx context.Context, client, fc *http.Client, pr Probe, projID, root string, opt Options, jsAcc map[string]bool) *model.Asset {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.URL(), nil)
 	if err != nil {
 		return nil
@@ -172,7 +226,9 @@ func probeOne(ctx context.Context, client *http.Client, pr Probe, projID, root s
 			reader = gz
 		}
 	}
-	title := readTitle(reader, 64*1024)
+	// 响应体一次性读取（上限 128KB）：标题/技术栈/JS 提取共用一份数据。
+	body, _ := readLimited(reader, 128*1024)
+	title := readTitle(bytes.NewReader(body), int64(len(body)))
 	a := newBaseAsset(projID, root)
 	a.Host = pr.Host
 	a.IP = pr.IP
@@ -184,7 +240,75 @@ func probeOne(ctx context.Context, client *http.Client, pr Probe, projID, root s
 	a.StatusCode = resp.StatusCode
 	a.CDN = IsCDNIP(pr.IP) || IsCDNRespHeader(resp.Header)
 	a.Source = SrcHTTPProbe
+	// v6.7.1：跳转链记录（first→final 的 URL 列表，http→https 归一目视化）。
+	if chain := redirectChain(resp); len(chain) > 1 {
+		a.Extra = AppendExtra(a.Extra, "redirects", chain)
+	}
+	// 技术栈指纹（内置规则表，命中特征才报）。
+	a.Tech = DetectTech(resp.Header, body, title)
+	// v6.10.0：响应体 hash（内容篡改监控）。
+	a.BodyHash = SHA1Hex(body)
+	// favicon hash（FOFA icon_hash 口径；失败静默跳过）。client 由 runBuiltIn 统一传入复用。
+	if hash := FaviconHash(ctx, fc, pr.Scheme, displayHostCollect(pr), portSuffixCollect(pr.Port)); hash != "" {
+		a.Extra = AppendExtra(a.Extra, "favicon", hash)
+	}
+	// JS/链接中的同根域候选（子域发现的新来源）。
+	for _, h := range ExtractHostsFromHTML(body, root) {
+		jsAcc[h] = true
+	}
 	return a
+}
+
+// displayHostCollect 探测端点的展示主机。
+func displayHostCollect(pr Probe) string {
+	if pr.Host != "" {
+		return pr.Host
+	}
+	return pr.IP
+}
+
+// portSuffixCollect favicon 请求的端口尾巴（80/443 省略，与主响应同源语义）。
+func portSuffixCollect(port int) string {
+	if port == 80 || port == 443 {
+		return ""
+	}
+	return ":" + strconv.Itoa(port)
+}
+
+// minDurCollect 取较小非零时长。
+func minDurCollect(a, b time.Duration) time.Duration {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// readLimited 读取至多 n 字节。
+func readLimited(r io.Reader, n int64) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, n))
+}
+
+// redirectChain 从最终响应回溯跳转链（v6.7.1）：沿 resp.Request → .Response.Request
+// 逐跳回溯，返回 first→final 顺序的 URL 列表（≤1 跳返回空）。
+func redirectChain(resp *http.Response) []string {
+	var rev []string
+	for rr := resp.Request; rr != nil; {
+		rev = append(rev, rr.URL.String())
+		if rr.Response == nil {
+			break
+		}
+		rr = rr.Response.Request
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
 }
 
 // readTitle 流式读取前 n 字节提取 <title>。

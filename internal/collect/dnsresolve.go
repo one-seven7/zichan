@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -175,6 +176,20 @@ func (r *DNSResolver) resolveSelfUDP(ctx context.Context, host string) (ips []st
 		}
 		ips = append(ips, ans.IPs...)
 		definitive = definitive || len(ans.IPs) > 0
+		// v6.7.1：A 无记录时补查 AAAA（IPv6-only 域名；A 有记录不额外查，
+		// 避免大规模扫描下每跳双倍查询延迟）。
+		if len(ans.IPs) == 0 {
+			for _, ns := range servers {
+				a6, err := dnsQueryOnce(ns, cur, dnsTypeAAAA)
+				if err == nil {
+					ips = append(ips, a6.IPs...)
+					definitive = definitive || len(a6.IPs) > 0
+					if len(a6.IPs) > 0 {
+						break
+					}
+				}
+			}
+		}
 		if ans.CNAME == "" || ans.CNAME == cur || visited[ans.CNAME] {
 			return ips, chain, definitive
 		}
@@ -194,6 +209,42 @@ func (r *DNSResolver) isWildcardIP(host, ip string) bool {
 	r.wcMu.Lock()
 	defer r.wcMu.Unlock()
 	return r.wildcard[root+":" + ip]
+}
+
+// LookupDNSRecords 查询域名的 MX/NS/TXT 记录（标准库实现，跨平台走系统解析器）。
+// v6.7.1 根域资产增强：MX 揭示邮件服务商、NS 揭示 DNS 托管、TXT 揭示 SPF/DKIM。
+// 每类限时 5s，失败返回空列表（尽力而为）。
+func LookupDNSRecords(ctx context.Context, host string) (mx, ns, txt []string) {
+	host = strings.TrimSpace(host)
+	if host == "" || IsIPv4(host) || IsIPv6(host) {
+		return
+	}
+	c1, c1c := context.WithTimeout(ctx, 5*time.Second)
+	defer c1c()
+	if v, err := net.DefaultResolver.LookupMX(c1, host); err == nil {
+		for _, m := range v {
+			h := strings.TrimSuffix(m.Host, ".")
+			if h != "" {
+				mx = append(mx, fmt.Sprintf("%d %s", m.Pref, h))
+	}
+		}
+	}
+	c2, c2c := context.WithTimeout(ctx, 5*time.Second)
+	defer c2c()
+	if v, err := net.DefaultResolver.LookupNS(c2, host); err == nil {
+		for _, n := range v {
+			h := strings.TrimSuffix(n.Host, ".")
+			if h != "" {
+				ns = append(ns, h)
+	}
+		}
+	}
+	c3, c3c := context.WithTimeout(ctx, 5*time.Second)
+	defer c3c()
+	if v, err := net.DefaultResolver.LookupTXT(c3, host); err == nil {
+		txt = append(txt, v...)
+	}
+	return
 }
 
 // DetectWildcard 探测根域名的泛解析：用随机子域名解析，

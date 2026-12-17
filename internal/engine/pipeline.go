@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,9 @@ type Pipeline struct {
 	// Cancels 进行中扫描的取消句柄注册表（v6.6.1 新增）。web 手动触发与
 	// scheduler 定时触发的扫描共用，stop 端点据此取消扫描。
 	Cancels *CancelRegistry
+
+	// Gate 全局并发扫描闸门（v6.7.0）：限制同时进行的扫描数（max_concurrent_scans）。
+	Gate *scanGate
 }
 
 // // // EngineConfig 引擎运行参数（来自应用配置）。
@@ -145,6 +149,56 @@ func (t *progressTracker) setStage(stage string, pct int) {
 	_ = t.st.UpdateRunProgress(t.runID, pct, stage)
 }
 
+// scanLimit 读全局并发扫描上限设置（max_concurrent_scans，≤0 = 不限制）。
+func (p *Pipeline) scanLimit() int {
+	v, _ := p.Store.GetSetting("max_concurrent_scans")
+	n, _ := strconv.Atoi(strings.TrimSpace(v))
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// filterQuotaSources 免费配额源保护（v6.12.0）：virustotal（500/天）/ securitytrails
+// （50/月）每个项目 24h 只实际查询一次——settings 记录查询时间戳，24h 内跳过。
+// 跳过轮次里该源不产出候选，但库内历史子域资产不受影响（不标 removed）。
+func (p *Pipeline) filterQuotaSources(proj *model.Project, enabled []string) []string {
+	const quotaTTL = 24 * time.Hour
+	out := make([]string, 0, len(enabled))
+	now := fmtTimeInt(time.Now().Unix())
+	for _, src := range enabled {
+		if src == collect.SrcVirusTotal || src == collect.SrcSecurityTrails {
+			key := "qt_cache_" + src + "_" + proj.ID
+			if v, _ := p.Store.GetSetting(key); v != "" {
+				if ts, err := strconv.ParseInt(v, 10, 64); err == nil && time.Since(time.Unix(ts, 0)) < quotaTTL {
+					logLine(proj.Name, "[quota] "+src+" 24h 内已查询过，本轮跳过（免费配额保护）")
+					continue
+				}
+			}
+			_ = p.Store.SetSetting(key, now)
+		}
+		out = append(out, src)
+	}
+	return out
+}
+
+// fmtTimeInt unix 秒转字符串。
+func fmtTimeInt(n int64) string { return strconv.FormatInt(n, 10) }
+
+// targetConcurrency 读单次扫描内的并行目标数（scan_target_concurrency，默认 3，
+// ≤1 = 串行——v6.9.0 多目标/CIDR 场景整轮耗时≈除以该值，硬上限 10）。
+func (p *Pipeline) targetConcurrency() int {
+	v, _ := p.Store.GetSetting("scan_target_concurrency")
+	n, _ := strconv.Atoi(strings.TrimSpace(v))
+	if n <= 0 {
+		return 3
+	}
+	if n > 10 {
+		return 10
+	}
+	return n
+}
+
 // normalizeService 归一化服务名，保证同一资产在不同来源下生成一致的入库键：
 // - 大小写统一小写（Censys 返回 "HTTPS" 等大写形式）；
 // - "http/https" 用端口推断（80→http，443→https，其余端口 https 优先 http）；
@@ -173,6 +227,16 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 	targets := ParseTargets(proj.TargetsRaw, p.Cfg.MaxTargets)
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("项目无有效目标")
+	}
+	// v6.7.0：全局并发扫描闸门（max_concurrent_scans 设置，0/空=不限制）。
+	// 在 CAS 之前排队：web 触发的扫描在后台 goroutine 里等待、scheduler 定时扫描
+	// 同样排队；排队期间 ctx 取消（stop）直接失败收尾，不占用扫描权。
+	if limit := p.scanLimit(); limit > 0 {
+		p.Gate.setMax(limit)
+		if !p.Gate.acquire(ctx) {
+			return nil, fmt.Errorf("扫描已取消（排队等待并发额度时）")
+		}
+		defer p.Gate.release()
 	}
 	// CAS 抢占扫描权，防止同项目并发扫描。
 	ok, err := p.Store.UpdateProjectStatusCAS(proj.ID, "idle", "running")
@@ -244,6 +308,8 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 		}
 	}
 	opt.Dictionary = collect.DictLines(p.DataDir, dictExtras...)
+	// v6.9.0 子域变异：项目历史子域的首段标签注入 Options，dnsbrute 做组合变异。
+	opt.KnownPrefixes = p.Store.ListProjectHostLabels(proj.ID)
 	keys := map[string]string{
 		"fofa_email":        setting("fofa_email"), // 兼容遗留配置（非空时走旧版 email:key 认证）
 		"fofa_key":          setting("fofa_key"),
@@ -257,6 +323,9 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 		"chinaz_key":        setting("chinaz_key"),
 		"intelx_key":        setting("intelx_key"),
 		"urlscan_key":       setting("urlscan_key"),
+		"securitytrails_key": setting("securitytrails_key"),
+		"virustotal_key":     setting("virustotal_key"),
+		"github_token":      setting("github_token"),
 	}
 	// 外部工具路径/命令（tool_*），子域名源与测绘源分别按需读取。
 	opt.Tools = map[string]string{}
@@ -264,7 +333,9 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 		collect.SetToolSubfinder, collect.SetToolNaabu, collect.SetToolHTTPx, collect.SetToolOneForAll,
 		collect.SetToolNmap,
 		"certspotter_token", "chinaz_key", "intelx_key", "urlscan_key",
+		"securitytrails_key", "github_token", "virustotal_key",
 		collect.SetScreenshotEnable, collect.SetSensitiveEnable,
+		"exposure_enabled", "recursive_subdomain",
 	} {
 		if v := setting(k); v != "" {
 			opt.Tools[k] = v
@@ -279,6 +350,12 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 	prog := newProgressTracker(p.Store, runID, len(targets))
 	prog.setStage("开始扫描", 1)
 
+	// v6.12.0 免费配额源保护：virustotal（500/天）/ securitytrails（50/月）每个
+	// 项目 24h 只实际查询一次——重复定时重扫不再烧配额（本轮跳过该源，历史子域
+	// 已在库里，diff 不会误判下线：产物仍在 merged 集合之外但库内资产不标 removed）。
+	// 注意：跳过源导致候选缺失，diff 的 removed 判定不受影响（removed 只看端口
+	// 级资产存活，历史域名资产仍由本轮其他来源覆盖或保留 removed_at 原状）。
+	enabled = p.filterQuotaSources(proj, enabled)
 	logLine(proj.Name, fmt.Sprintf("开始扫描: 目标 %d 个, 启用源 %v", len(targets), enabled))
 	notify.Publish(notify.KindScan, proj.Name, "开始扫描: 目标 "+itoa(len(targets))+" 个")
 	// 跨目标汇合：key = host|ip|port|service（带服务归一化，多源命中合并去重）
@@ -294,31 +371,58 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 			merged[k] = mergeAsset(merged[k], as)
 		}
 	}
+	// 兜底（P44）：发现类源只产出候选域名，未勾 resolve 时自动补跑解析。
+	hasDiscovery, hasResolve := false, false
+	for _, s := range enabled {
+		switch s {
+		case collect.SrcSubfinder, collect.SrcCrtsh, collect.SrcDNSBrute, collect.SrcOneForAll,
+			collect.SrcCertspotter, collect.SrcChinaz, collect.SrcIntelX, collect.SrcURLScan,
+			collect.SrcSecurityTrails, collect.SrcGitHub, collect.SrcVirusTotal:
+			hasDiscovery = true
+		case collect.SrcResolve:
+			hasResolve = true
+		}
+	}
+	scanSources := enabled
+	if hasDiscovery && !hasResolve {
+		scanSources = append(append([]string{}, enabled...), collect.SrcResolve)
+		logLine(proj.Name, "提示: 已勾选子域名发现源但未勾选 resolve，域名无法解析成资产，本轮自动补充 DNS 解析（可在项目设置中显式勾选）")
+	}
+
+	// v6.9.0 并行目标扫描（scan_target_concurrency，默认 3，≤1 = 串行）：
+	// 多目标/CIDR 项目此前逐个串行扫（300 目标 = 小时级），并发后按上限同时扫 N 个
+	// 目标，整轮耗时≈除以并发数。merged/merge 与 toolCalls 加锁；progressTracker
+	// 自带锁可直接共享；DNSResolver 状态有锁、并发安全。
+	targetConc := p.targetConcurrency()
+	var mergeMu sync.Mutex
+	var wgT sync.WaitGroup
+	semT := make(chan struct{}, maxInt(1, targetConc))
+	toolCallsPtr := &toolCalls
 	for _, tgt := range targets {
 		if ctx.Err() != nil {
-			return fail(ctx.Err())
+			break // 取消：停止派发新目标，wgT.Wait 等在飞目标收敛
 		}
-		// 兜底（P44）：发现类源（subfinder/crtsh/dnsbrute 等）只产出候选域名，
-		// 最终资产必须经 resolve（DNS 解析）产出；用户只勾发现源不勾 resolve 时
-		// 扫描恒为 0 条资产（容器实测踩坑）。此处自动补跑解析并在日志说明。
-		hasDiscovery, hasResolve := false, false
-		for _, s := range enabled {
-			switch s {
-			case collect.SrcSubfinder, collect.SrcCrtsh, collect.SrcDNSBrute, collect.SrcOneForAll,
-				collect.SrcCertspotter, collect.SrcChinaz, collect.SrcIntelX, collect.SrcURLScan:
-				hasDiscovery = true
-			case collect.SrcResolve:
-				hasResolve = true
-			}
-		}
-		scanSources := enabled
-		if hasDiscovery && !hasResolve {
-			scanSources = append(append([]string{}, enabled...), collect.SrcResolve)
-			logLine(proj.Name, "提示: 已勾选子域名发现源但未勾选 resolve，域名无法解析成资产，本轮自动补充 DNS 解析（可在项目设置中显式勾选）")
-		}
-		out := p.scanTarget(ctx, proj, tgt, scanSources, opt, resolver, keys, prog)
-		toolCalls += len(enabled)
-		merge(out)
+		semT <- struct{}{}
+		wgT.Add(1)
+		go func(tgt *collect.Target) {
+			defer wgT.Done()
+			defer func() { <-semT }()
+			// 采集器内部 panic 不能拖垮整轮扫描（对齐单源 recover 语义）。
+			defer func() {
+				if r := recover(); r != nil {
+					logLine(proj.Name, fmt.Sprintf("[target %s] 采集 panic: %v", tgt.Root, r))
+				}
+			}()
+			out := p.scanTarget(ctx, proj, tgt, scanSources, opt, resolver, keys, prog)
+			mergeMu.Lock()
+			merge(out)
+			*toolCallsPtr += len(enabled)
+			mergeMu.Unlock()
+		}(tgt)
+	}
+	wgT.Wait()
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
 	}
 	// v6.5 需求②末段：对本项目的导入资产（source 含 import）做存活验证 + 端口扫描，
 	// 产物并入本轮集合参与 diff（消除「导入资产每轮被误判下线」）。
@@ -338,7 +442,8 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 	}
 	_ = p.Store.BumpScans(1)
 	_ = p.Store.BumpAssets(result.Total)
-	_ = p.Store.BumpEvents(result.Added + result.Removed + result.Changed)
+	// v6.7.1：事件数改用本轮实际落库数（含 sensitive/exposure），统计口径完整。
+	_ = p.Store.BumpEvents(result.Events)
 	_ = p.Store.BumpToolCalls(toolCalls)
 	_ = p.Store.MarkProjectScanFinished(proj.ID, "idle")
 	summary.Total, summary.Added, summary.Removed, summary.Changed = result.Total, result.Added, result.Removed, result.Changed

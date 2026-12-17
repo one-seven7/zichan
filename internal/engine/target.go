@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 
 	"zichan/internal/collect"
 	"zichan/internal/model"
@@ -17,6 +20,12 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 
 	// 1. 子域名发现（subfinder / crtsh / dnsbrute 并行）
 	hosts := collect.RunSubdomainSources(ctx, proj, tgt, enabled, opt)
+	// v6.7.1 一层递归发现（recursive_subdomain=1 开启）：对首轮子域再过 crt.sh，
+	// 挖出 dev.oa.example.com 这类深层子域。
+	if opt.Tools["recursive_subdomain"] == "1" {
+		deep := collect.RunRecursiveSubdomains(ctx, proj, tgt.Root, hosts, opt, recursiveDepth(opt))
+		hosts = append(hosts, deep...)
+	}
 	if !tgt.IsIP {
 		hosts = append(hosts, tgt.Root) // 根域名本身也是候选
 	}
@@ -38,10 +47,66 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	tgt.IPs = setKeys(ipSet)
 	prog.advance("DNS 解析 "+tgt.Root, "resolve")
 
+	// 2.5 根域 DNS 记录 + WHOIS 采集（v6.7.1）→ 根域资产 extra。
+	// 根域名行可能不在 resolved 中（解析失败），缺失时补一条仅含记录信息的域名资产。
+	if !tgt.IsIP {
+		mx, ns, txt := collect.LookupDNSRecords(ctx, tgt.Root)
+		wi := collect.LookupWhois(ctx, tgt.Root)
+		// v6.10.0：SecurityTrails 历史解析 IP（key 已配时顺带查询，发现换过站的资产）。
+		var historyIPs []string
+		if k := opt.Tools["securitytrails_key"]; k != "" {
+			historyIPs = (&collect.SecurityTrailsCollector{Key: k}).HistoryIPs(ctx, tgt.Root)
+		}
+		if len(mx)+len(ns)+len(txt) > 0 || wi != nil || len(historyIPs) > 0 {
+			rec := map[string]any{}
+			if len(mx) > 0 {
+				rec["mx"] = mx
+			}
+			if len(ns) > 3 {
+				ns = ns[:3]
+			}
+			if len(ns) > 0 {
+				rec["ns"] = ns
+			}
+			if len(txt) > 5 {
+				txt = txt[:5]
+			}
+			if len(txt) > 0 {
+				rec["txt"] = txt
+			}
+			if wi != nil {
+				rec["whois"] = wi
+			}
+			if len(historyIPs) > 0 {
+				rec["history_ips"] = historyIPs
+			}
+			attached := false
+			for _, a := range resolved {
+				if a.Host == tgt.Root && a.Port == 0 {
+					a.Extra = collect.AppendExtra(a.Extra, "dns", rec)
+					attached = true
+					break
+				}
+			}
+			if !attached {
+				// 根域行缺失：补一条仅含 DNS 记录信息的域名资产（沿用 resolve 来源）。
+				ra := &model.Asset{Root: tgt.Root, Host: tgt.Root, Port: 0, Source: collect.SrcResolve}
+				ra.Extra = collect.AppendExtra("", "dns", rec)
+				resolved = append(resolved, ra)
+			}
+		}
+	}
+
 	// 3. 端口扫描（内置 / naabu）
 	pt := &collect.Target{Raw: tgt.Raw, Root: tgt.Root, IsIP: tgt.IsIP, Host: tgt.Host, IPs: tgt.IPs}
 	portsByIP := collect.RunPortSources(ctx, proj, pt, enabled, opt)
 	prog.advance("端口扫描 "+tgt.Root, "port")
+
+	// 3.2 UDP 服务探测（v6.7.1：DNS/NTP/SNMP 三个可靠响应协议，有响应才记资产）。
+	// 端口并入 portsByIP 由汇合循环产出资产（service 由 ServiceName 映射）。
+	for _, a := range collect.RunUDPProbes(ctx, tgt.IPs, opt) {
+		portsByIP[a.IP] = append(portsByIP[a.IP], a.Port)
+	}
 
 	// 3.5 nmap 服务指纹（可选源；外部工具不可用时静默跳过，不影响主流程）
 	nmapAssets, err := collect.RunNmapSource(ctx, proj, pt, enabled, opt)
@@ -53,11 +118,148 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 
 	// 4. HTTP 探测（域名:端口 与 IP:端口 组合）；sensitive_enabled=1 时叠加敏感信息检测
 	probes := buildProbes(tgt, resolved, portsByIP)
-	httpAssets := collect.RunHTTPSource(ctx, proj, rt, enabled, opt, probes)
+	httpAssets, jsHosts := collect.RunHTTPSource(ctx, proj, rt, enabled, opt, probes)
 	if len(httpAssets) > 0 && collect.SensitiveEnabled(opt) {
 		collect.ApplySensitiveScan(ctx, httpAssets, opt)
 	}
+	// v6.7.0 暴露面探测（exposure_enabled=1 开启）：与敏感信息检测同模式的后置处理。
+	if len(httpAssets) > 0 && collect.ExposureEnabled(opt) {
+		collect.ApplyExposureScan(ctx, httpAssets, opt)
+	}
 	prog.advance("HTTP 探测 "+tgt.Root, "http")
+
+	// 4.5 JS 域名候选二次解析 + 探测闭环（v6.9.0）：HTTP 探测页面里提取的同根域
+	// 候选解析成功后，再做 端口快扫 + Web 口 HTTP 指纹（此前只入库不探测，
+	// 资产"有名无实"）。产物攒在 post，汇合阶段并入。
+	var post []*model.Asset
+	if len(jsHosts) > 0 && !tgt.IsIP {
+		candidates := jsHosts
+		if len(candidates) > 100 {
+			candidates = candidates[:100]
+		}
+		n := 0
+		for _, res := range resolver.ResolveMany(ctx, candidates, nil) {
+			if len(res.IPs) == 0 {
+				continue
+			}
+			ips := res.IPs
+			if len(ips) > 3 {
+				ips = ips[:3]
+			}
+			for _, ip := range ips {
+				post = append(post, &model.Asset{
+					Root: tgt.Root, Host: res.Host, IP: ip,
+					Service: "", Source: collect.SrcJSFind,
+				})
+				n++
+				// 探测闭环：TopPorts 快扫 + Web 口指纹（每候选限 3 IP，防爆炸）。
+				for _, port := range collect.ScanPorts(ctx, ip, opt.TopPorts, opt.PortTimeout, opt.PortConcurrency, nil) {
+					post = append(post, importPortAsset(ctx, proj.ID, tgt.Root, res.Host, ip, port, opt.HTTPTimeout)...)
+				}
+			}
+		}
+		if n > 0 {
+			logLine(proj.Name, fmt.Sprintf("[jsfind] %s 从页面 JS/链接解析出 %d 条新资产（含探测）", tgt.Root, n))
+		}
+	}
+
+	// 4.6 FOFA icon_hash 反查（v6.7.0）：对 HTTP 探测产物的 favicon hash 反查
+	// 全网同图标资产（发现主站之外的旁站）。仅 fofa 启用且有 key 时执行，每目标最多 3 个 hash。
+	if len(httpAssets) > 0 && fofaOn(enabled) && keys["fofa_key"] != "" && !tgt.IsIP {
+		var hashes []string
+		seenHash := map[string]bool{}
+		for _, a := range httpAssets {
+			if h := extraString(a.Extra, "favicon"); h != "" && !seenHash[h] {
+				seenHash[h] = true
+				hashes = append(hashes, h)
+				if len(hashes) >= 3 {
+					break
+				}
+			}
+		}
+		for _, h := range hashes {
+			fc := &collect.FOFACollector{Email: keys["fofa_email"], Key: keys["fofa_key"]}
+			iconAssets, err := fc.IconQuery(ctx, h, 200)
+			if err != nil {
+				logLine(proj.Name, "[fofa-icon] 反查失败: "+err.Error())
+				continue
+			}
+			for _, a := range iconAssets {
+				a.ProjectID = proj.ID
+				a.Root = tgt.Root
+				a.Source = collect.SrcFOFA
+				a.Extra = collect.AppendExtra(a.Extra, "icon_hash", h)
+			}
+			post = append(post, iconAssets...)
+		}
+	}
+
+	// 4.7 多测绘源 IP 反查（v6.12.0：fofa/hunter/shodan——对端口扫描确认存活的
+	// IP 反查全部旁站域名，一个 IP 背后往往挂着大量不相关站点，扩资产面最直接。
+	// 每源每目标最多反查 5 个 IP；quake/censys 语法差异大暂不接入）。
+	type revSrc struct {
+		name string
+		fn   func(context.Context, string, int) ([]*model.Asset, error)
+	}
+	var revs []revSrc
+	if fofaOn(enabled) && keys["fofa_key"] != "" {
+		fc := &collect.FOFACollector{Email: keys["fofa_email"], Key: keys["fofa_key"]}
+		revs = append(revs, revSrc{"fofa", fc.IPReverse})
+	}
+	if hunterOn(enabled) && keys["hunter_key"] != "" {
+		hc := &collect.HunterCollector{Key: keys["hunter_key"]}
+		revs = append(revs, revSrc{"hunter", hc.IPQuery})
+	}
+	if shodanOn(enabled) && keys["shodan_key"] != "" {
+		sc := &collect.ShodanCollector{Key: keys["shodan_key"]}
+		revs = append(revs, revSrc{"shodan", sc.IPQuery})
+	}
+	if len(revs) > 0 && len(tgt.IPs) > 0 {
+		revIPs := tgt.IPs
+		if len(revIPs) > 5 {
+			revIPs = revIPs[:5]
+		}
+		for _, rs := range revs {
+			for _, ip := range revIPs {
+				select {
+				case <-ctx.Done():
+					return nil
+				default:
+				}
+				ipAssets, err := rs.fn(ctx, ip, 500)
+				if err != nil {
+					logLine(proj.Name, "["+rs.name+"-ip] "+ip+" 旁站反查失败: "+err.Error())
+					continue
+				}
+				n := 0
+				for _, a := range ipAssets {
+					a.ProjectID = proj.ID
+					a.Root = tgt.Root
+					a.Extra = collect.AppendExtra(a.Extra, "reverse_ip", ip)
+					if a.Host == "" || a.Host == ip {
+						continue // 纯 IP 行与端口扫描产物重复
+					}
+					a.Source = collect.SrcFOFA
+					if rs.name == "hunter" {
+						a.Source = collect.SrcHunter
+					} else if rs.name == "shodan" {
+						a.Source = collect.SrcShodan
+					}
+					// v6.9.0 探测闭环：Web 口资产补 HTTP 指纹（每 IP 最多前 20 条，防爆炸）。
+					if a.Port > 0 && collect.IsWebPort(a.Port) && n < 20 {
+						if list := collect.ProbeHTTPEndpoint(ctx, a.Host, a.IP, a.Port, opt.HTTPTimeout); len(list) > 0 {
+							a.Scheme, a.Title, a.Server, a.StatusCode = list[0].Scheme, list[0].Title, list[0].Server, list[0].StatusCode
+						}
+					}
+					post = append(post, a)
+					n++
+				}
+				if n > 0 {
+					logLine(proj.Name, fmt.Sprintf("[%s-ip] %s 旁站反查到 %d 条域名资产", rs.name, ip, n))
+				}
+			}
+		}
+	}
 
 	// 5. 网络空间测绘（FOFA / 鹰图 / Quake / ZoomEye）
 	cyberAssets, _ := collect.RunCyberspaceSources(ctx, proj, tgt, enabled, opt, keys)
@@ -81,7 +283,94 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	out = append(out, nmapAssets...)
 	out = append(out, httpAssets...)
 	out = append(out, cyberAssets...)
+	out = append(out, post...)
+	// v6.7.0：TLS 证书采集（尽力而为的增强——对 TLS 端口/https 资产做一次握手，
+	// 填充 颁发者/有效期/SAN；失败静默跳过）。v6.9.0：SAN 同根域反哺子域发现——
+	// 证书里出现的候选域名当场解析，命中即产出资产（source=certsan）。
+	collect.ApplyTLSScan(ctx, out, opt)
+	if !tgt.IsIP {
+		exclude := map[string]bool{}
+		for _, h := range tgt.Hosts {
+			exclude[h] = true
+		}
+		for _, a := range out {
+			if a.Host != "" {
+				exclude[a.Host] = true
+			}
+		}
+		if sanHosts := collect.ExtractSANHosts(out, tgt.Root, exclude); len(sanHosts) > 0 {
+			n := 0
+			for _, res := range resolver.ResolveMany(ctx, sanHosts, nil) {
+				if len(res.IPs) == 0 {
+					continue
+				}
+				for _, ip := range res.IPs {
+					out = append(out, &model.Asset{
+						Root: tgt.Root, Host: res.Host, IP: ip,
+						Service: "", Source: collect.SrcCertSAN,
+					})
+					n++
+				}
+			}
+			if n > 0 {
+				logLine(proj.Name, fmt.Sprintf("[certsan] %s 从证书 SAN 解析出 %d 条新资产", tgt.Root, n))
+			}
+		}
+	}
 	return out
+}
+
+// recursiveDepth 解析递归子域深度设置（recursive_subdomain：1/2 = 深度，空/0 = 关闭）。
+func recursiveDepth(opt collect.Options) int {
+	switch strings.TrimSpace(opt.Tools["recursive_subdomain"]) {
+	case "1":
+		return 1
+	case "2":
+		return 2
+	}
+	return 0
+}
+
+// fofaOn 判断是否启用了 fofa 源。
+func fofaOn(enabled []string) bool {
+	for _, s := range enabled {
+		if s == collect.SrcFOFA {
+			return true
+		}
+	}
+	return false
+}
+
+// hunterOn / shodanOn 判断是否启用对应测绘源。
+func hunterOn(enabled []string) bool {
+	for _, s := range enabled {
+		if s == collect.SrcHunter {
+			return true
+		}
+	}
+	return false
+}
+
+func shodanOn(enabled []string) bool {
+	for _, s := range enabled {
+		if s == collect.SrcShodan {
+			return true
+		}
+	}
+	return false
+}
+
+// extraString 从资产 extra（JSON 对象）读取字符串键。
+func extraString(extra, key string) string {
+	if extra == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(extra), &m) != nil {
+		return ""
+	}
+	v, _ := m[key].(string)
+	return v
 }
 
 // dedupStrings 去重。
