@@ -69,13 +69,26 @@ const routes = {
 };
 window.addEventListener('hashchange', render);
 
+/* v6.6.1 新增：
+   renderSeq 路由请求序号——hash 快速切换时旧 fetch 的慢响应不再覆盖新视图；
+   progressTimer 扫描进度轮询句柄收口到本文件（原先只有 renderDetail 入口清理，
+   离开详情页后轮询泄漏，扫描结束时回调把用户所在页面劫持回旧详情页）。 */
+let renderSeq = 0;
+let progressTimer = null;
+
 function render() {
+  const seq = ++renderSeq;
+  // v6.6.1：离开详情页立即停止进度轮询（泄漏 + 视图劫持修复）。
+  clearInterval(progressTimer);
+  progressTimer = null;
   const seg = (location.hash.replace('#/', '') || 'dashboard').split('?')[0];
   const slash = seg.indexOf('/');
   const name = slash >= 0 ? seg.slice(0, slash) : seg;
-  const arg = slash >= 0 ? decodeURIComponent(seg.slice(slash + 1)) : '';
-  // #/project/<id> 为项目详情路由（detail.js viewProjectDetail 写入）；
-  // 详情页没有独立导航项，高亮保持映射到「项目」。
+  let arg = '';
+  if (slash >= 0) {
+    try { arg = decodeURIComponent(seg.slice(slash + 1)); }
+    catch { arg = seg.slice(slash + 1); } // v6.6.1：畸形 hash（孤立 %）不再让路由整体失效
+  }
   const navName = name === 'project' ? 'projects' : name;
   document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === navName));
   let view;
@@ -84,9 +97,30 @@ function render() {
   Promise.resolve(view()).catch((e) => { app.innerHTML = `<div class="empty">加载失败: ${esc(e.message)}</div>`; });
 }
 
+/* ---------- data-act 事件委托（v6.6.1 XSS 修复核心） ----------
+   原实现把 esc() 过的值拼进内联 onclick="fn('...')"：HTML 属性解码会把 &#39;
+   还原成 ' 再交给 JS 求值，等于没转义——名称含撇号（don't / Bob's）时按钮必然
+   失效，特殊字符 host 可逃逸单引号构成存储型 XSS。
+   改为 data-* 属性 + 委托：dataset 只经过一次 HTML 实体解码，取到的即原始值。 */
+const actions = {
+  'host-detail': (el) => showHostDetail(el.dataset.pid, el.dataset.argHost),
+  'tag-edit': (el) => showTagEdit(el.dataset.id, el.dataset.tags || '', el.dataset.note || ''),
+  'del-confirm': (el) => showDeleteConfirm(el.dataset.argHost),
+  'export-menu': (el) => exportMenu(el.dataset.id, el.dataset.argName),
+  'delete-project': (el) => deleteProject(el.dataset.id, el.dataset.argName),
+};
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el || !actions[el.dataset.act]) return;
+  e.preventDefault();
+  actions[el.dataset.act](el);
+});
+
 /* ---------- 仪表盘 ---------- */
 async function viewDashboard() {
+  const seq = renderSeq; // v6.6.1：慢响应不覆盖新切换的视图
   const d = await api('/api/dashboard');
+  if (seq !== renderSeq) return;
   const maxScans = Math.max(1, ...d.work_stats.map((w) => w.scans));
   app.innerHTML = `
   <h2>仪表盘</h2>
@@ -172,12 +206,14 @@ function eventsTableFlat(list, projNames) {
 async function viewEvents(type) {
   if (type === undefined) type = eventsFilter.type;
   eventsFilter.type = type;
+  const seq = renderSeq;
   const agg = eventsFilter.agg !== false;
   const params = new URLSearchParams({ limit: '200' });
   if (type) params.set('type', type);
   if (!agg) params.set('agg', '0');
   if (eventsFilter.project) params.set('project_id', eventsFilter.project);
   const [data, projects] = await Promise.all([api('/api/events?' + params.toString()), api('/api/projects')]);
+  if (seq !== renderSeq) return; // v6.6.1：快速切换筛选时旧响应不覆盖新筛选结果
   const names = {};
   for (const p of projects) names[p.id] = p.name;
   const opts = ['', 'first_seen', 'removed', 'changed', 'back', 'sensitive', 'manual'];
@@ -243,7 +279,9 @@ const SETTING_TABS = [
 ];
 
 async function viewSettings() {
+  const seq = renderSeq;
   const s = await api('/api/settings');
+  if (seq !== renderSeq) return;
   const bySection = {};
   for (const f of SETTING_FIELDS) (bySection[f.section] = bySection[f.section] || []).push(f);
   const renderFields = (section) => (bySection[section] || []).map((f) => {
@@ -567,7 +605,11 @@ let liveMsgs = [];
 const LIVE_MAX = 200;
 let liveCollapsed = false;
 let liveHidden = false;   // 完全隐藏：浮窗不占位，仅屏幕右缘小标签可唤回
-let liveHiddenMark = 0;   // 隐藏时刻的消息基数（用于右缘标签未读计数）
+let liveHiddenMark = 0;   // 隐藏时刻的消息基数（缓存条数口径）
+let liveUnread = 0;       // v6.6.1：隐藏期未读累加器——原「缓存长度-隐藏时刻基数」
+                          // 在缓存被 200 条截断后计数失真（角标永远不亮）
+let liveRetries = 0;      // WS 重连退避计数
+let liveRenderTimer = null; // 渲染节流句柄
 
 function liveBadge(k) {
   const map = { log: '💬', event: '⚡', scan: '🚀' };
@@ -581,9 +623,8 @@ function renderLive() {
     // 完全隐藏态：不渲染浮窗内容，仅更新右缘小标签上的未读计数
     const b = $('#liveTabBadge');
     if (b) {
-      const n = liveMsgs.length - liveHiddenMark;
-      b.style.display = n > 0 ? 'inline-block' : 'none';
-      b.textContent = n > 99 ? '99+' : String(n);
+      b.style.display = liveUnread > 0 ? 'inline-block' : 'none';
+      b.textContent = liveUnread > 99 ? '99+' : String(liveUnread);
     }
     return;
   }
@@ -600,11 +641,19 @@ function renderLive() {
   if (stick) box.scrollTop = box.scrollHeight;
 }
 
+/* scheduleLiveRender 渲染节流：高频日志消息到达时最多 150ms 合并渲染一次，
+   替代每条消息全量重建 200 行 innerHTML 导致的长扫描期间页面持续卡顿。 */
+function scheduleLiveRender() {
+  if (liveRenderTimer) return;
+  liveRenderTimer = setTimeout(() => { liveRenderTimer = null; renderLive(); }, 150);
+}
+
 function liveConnect() {
   if (liveWS) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   try { liveWS = new WebSocket(`${proto}://${location.host}/api/ws`); } catch { liveWS = null; return; }
   liveWS.onopen = () => {
+    liveRetries = 0; // 重连成功重置退避
     const st = $('#liveState');
     if (st) { st.textContent = '已连接'; st.style.color = 'var(--green)'; }
   };
@@ -613,14 +662,18 @@ function liveConnect() {
       const m = JSON.parse(ev.data);
       liveMsgs.push(m);
       if (liveMsgs.length > LIVE_MAX) liveMsgs.splice(0, liveMsgs.length - LIVE_MAX);
-      renderLive();
+      if (liveHidden) liveUnread++; // 未读独立累加，不受环形缓存截断影响
+      scheduleLiveRender();
     } catch {}
   };
   liveWS.onclose = () => {
     liveWS = null;
+    liveRetries++;
+    // v6.6.1：指数退避（5s 起步、封顶 60s）——服务端长时间不可用时不再每 5s 永久重试。
+    const delay = Math.min(60000, 5000 * Math.pow(2, Math.min(liveRetries - 1, 5)));
     const st = $('#liveState');
-    if (st) { st.textContent = '已断开，5s 后重连…'; st.style.color = 'var(--red)'; }
-    setTimeout(liveConnect, 5000);
+    if (st) { st.textContent = `已断开，${Math.round(delay / 1000)}s 后重连…`; st.style.color = 'var(--red)'; }
+    setTimeout(liveConnect, delay);
   };
   liveWS.onerror = () => { try { liveWS.close(); } catch {} };
 }
@@ -632,6 +685,7 @@ function setLiveMode(mode) {
   liveCollapsed = mode === 'collapsed';
   liveHidden = mode === 'hidden';
   if (liveHidden) liveHiddenMark = liveMsgs.length;
+  if (!liveHidden) liveUnread = 0; // 唤回/展开即清零未读
   const panel = $('#livePanel'), tab = $('#liveTab');
   if (panel) panel.style.display = liveHidden ? 'none' : '';
   if (tab) tab.style.display = liveHidden ? 'flex' : 'none';

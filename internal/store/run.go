@@ -148,8 +148,8 @@ func (s *Store) ListEventsByHost(projectID, host string, limit int) ([]*model.As
 		limit = 200
 	}
 	rows, err := s.db.Query(`SELECT id,project_id,run_id,type,asset_key,host,ip,port,detail,created_at FROM asset_events
-		WHERE project_id=? AND (host=? OR (host='' AND (asset_key LIKE ? OR asset_key LIKE ?)))
-		ORDER BY id DESC LIMIT ?`, projectID, host, host+"|%", "|"+host+"|%", limit)
+		WHERE project_id=? AND (host=? OR (host='' AND (asset_key LIKE ? ESCAPE '\' OR asset_key LIKE ? ESCAPE '\')))
+		ORDER BY id DESC LIMIT ?`, projectID, host, likeEscape(host)+"|%", likeEscape("|"+host+"|%"), limit)
 	if err != nil {
 		return nil, err
 	}

@@ -42,10 +42,10 @@ type ScanConfig struct {
 }
 
 // LogConfig 日志配置。
+// v6.6.1：移除 level / filename 两个死配置（全库无消费者，日志固定输出 stdout；
+// 留着只会误导用户改了无效）。
 type LogConfig struct {
-	Level  string `yaml:"level"`  // debug / info / warn / error
-	Dir    string `yaml:"dir"`    // 日志目录，空表示仅输出 stdout
-	Filename string `yaml:"filename"`
+	Dir string `yaml:"dir"` // 日志目录，空表示仅输出 stdout
 }
 
 // Default 返回默认配置。
@@ -61,7 +61,7 @@ func Default() *Config {
 			DNSConcurrency:    20,
 			MaxTargetsPerProj: 50,
 		},
-		Log: LogConfig{Level: "info", Dir: "logs", Filename: "zichan.log"},
+		Log: LogConfig{Dir: "logs"},
 	}
 }
 
@@ -81,7 +81,19 @@ func (c *DatabaseConfig) Dir() string {
 func Load(path string) (*Config, error) {
 	cfg := Default()
 	data, err := os.ReadFile(path)
+	explicitHost := false
 	if err == nil {
+		// v6.6.1：先探测 host 键是否显式出现在文件里。原实现无法区分「文件里没写
+		// （取默认值）」与「用户显式写了 host: 127.0.0.1」——Linux 服务器上为安全
+		// 考虑仅本机监听的显式配置会被静默改绑 0.0.0.0 暴露到所有网卡。
+		var probe struct {
+			Server struct {
+				Host *string `yaml:"host"`
+			} `yaml:"server"`
+		}
+		if yaml.Unmarshal(data, &probe) == nil && probe.Server.Host != nil {
+			explicitHost = true
+		}
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
 		}
@@ -95,9 +107,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.normalize()
-	// 容器内默认监听 0.0.0.0（否则端口映射后宿主机无法访问）；
-	// 显式配置/ZICHAN_HOST 时以配置与环境变量为准。
-	if runtime.GOOS != "windows" && cfg.Server.Host == "127.0.0.1" && os.Getenv("ZICHAN_HOST") == "" {
+	// 容器内默认监听 0.0.0.0（否则端口映射后宿主机无法访问）；ZICHAN_HOST /
+	// 显式配置文件里的 host 键始终优先。v6.6.1：仅在文件未显式写 host 时应用容器默认。
+	if !explicitHost && runtime.GOOS != "windows" && cfg.Server.Host == "127.0.0.1" && os.Getenv("ZICHAN_HOST") == "" {
 		cfg.Server.Host = "0.0.0.0"
 	}
 	// 环境变量覆盖（便于容器化部署）。
@@ -131,7 +143,6 @@ func (c *Config) normalize() {
 	if s.PortConcurrency <= 0 { s.PortConcurrency = 300 }
 	if s.DNSConcurrency <= 0 { s.DNSConcurrency = 20 }
 	if s.MaxTargetsPerProj <= 0 { s.MaxTargetsPerProj = 50 }
-	if c.Log.Level == "" { c.Log.Level = "info" }
 }
 
 // EnsureDirs 确保数据库与日志目录存在。

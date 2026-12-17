@@ -126,18 +126,25 @@ func genPassword(n int) (string, error) {
 }
 
 // verify 校验登录密码；连续失败达到阈值临时锁定（防暴力破解）。
+// v6.6.1 修复：bcrypt（约 60-100ms）不再持有 a.mu 写锁执行——原先所有已登录请求的
+// sign() 都要抢同一把锁的读锁，匿名洪泛 /api/auth/login 会把全部 /api/* 串行阻塞。
+// 顺序：锁内快速检查锁定态 → 锁外做 bcrypt → 锁内更新失败计数。
 func (a *authManager) verify(password string) (bool, string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.lockUntil.After(time.Now()) {
-		return false, fmt.Sprintf("失败次数过多，已锁定 %d 秒",
-			int(time.Until(a.lockUntil).Seconds())+1)
+		remaining := int(time.Until(a.lockUntil).Seconds()) + 1
+		a.mu.Unlock()
+		return false, fmt.Sprintf("失败次数过多，已锁定 %d 秒", remaining)
 	}
+	a.mu.Unlock()
 	hash, err := a.store.GetSetting(settingAuthPass)
 	if err != nil || hash == "" {
 		return false, "系统尚未初始化密码，请重启程序"
 	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+	ok := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !ok {
 		a.failN++
 		if a.failN >= maxLoginFails {
 			a.lockUntil = time.Now().Add(loginLockDur)
@@ -231,11 +238,14 @@ func (a *authManager) validRequest(r *http.Request) bool {
 }
 
 // allowPath 无需登录即可访问的路径：登录页、静态样式/脚本、登录/登出接口。
-// 静态资源（style.css / app.js / diff.js）不含敏感信息且需保证页面可整体加载，统一放行。
-// 教训（v5.5.1）：新增 embed 静态资源必须同步加入白名单，否则匿名请求被 302 成登录页 HTML。
+// 静态资源（style.css / app.js / detail.js / projects.js / diff.js）不含敏感信息
+// 且需保证页面可整体加载，统一放行。
+// 教训（v5.5.1）：新增 embed 静态资源必须同步加入白名单，否则匿名请求被 302 成
+// 登录页 HTML。v6.6.1 补齐 detail.js / projects.js（v6 漏配：会话过期后停留在
+// SPA 内刷新，这两个脚本被 302 成 HTML → JS 语法错误、页面假死）。
 func allowPath(p string) bool {
 	switch p {
-	case "/login", "/style.css", "/app.js", "/diff.js", "/favicon.ico",
+	case "/login", "/style.css", "/app.js", "/detail.js", "/projects.js", "/diff.js", "/favicon.ico",
 		"/api/auth/login", "/api/auth/logout", "/api/auth/first-password":
 		return true
 	}

@@ -33,7 +33,8 @@ var (
 	detectItems = map[string]DetectResult{}
 )
 
-// DetectTool 检测单个工具的真实可用性。未知工具名返回未命中。
+// DetectTool 检测单个工具的真实可用性（优先命中进程级缓存，含失败结论）。
+// 未知工具名返回未命中。
 func DetectTool(name string) DetectResult {
 	detectLock.Lock()
 	cached, ok := detectItems[name]
@@ -41,6 +42,21 @@ func DetectTool(name string) DetectResult {
 	if ok {
 		return cached
 	}
+	return detectUncached(name)
+}
+
+// DetectToolForce 强制绕过缓存重新探测并刷新缓存（v6.6.1：原实现检测端点也命中
+// 缓存——工具装好后点「检测」按钮永远返回旧的「未找到」直到重启进程）。
+func DetectToolForce(name string) DetectResult {
+	r := detectUncached(name)
+	detectLock.Lock()
+	detectItems[name] = r
+	detectLock.Unlock()
+	return r
+}
+
+// detectUncached 实际执行探测。
+func detectUncached(name string) DetectResult {
 	var r DetectResult
 	switch name {
 	case "subfinder", "naabu", "httpx":
@@ -50,9 +66,6 @@ func DetectTool(name string) DetectResult {
 	default:
 		r = DetectResult{Name: name, Message: "未知工具"}
 	}
-	detectLock.Lock()
-	detectItems[name] = r
-	detectLock.Unlock()
 	return r
 }
 

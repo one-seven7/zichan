@@ -44,6 +44,12 @@ func (s *Store) DeleteAssetsByHost(projectID, host string) ([]*model.Asset, int6
 	return assets, n, nil
 }
 
+// likeEscape 转义 LIKE 模式中的通配符（配合 ESCAPE '\' 使用）：域名中的下划线
+// （_dmarc.example.com 等 DNS TXT 形态）或百分号不再被当通配符误匹配/误删。
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 // DeleteEventsByHost 删除项目内指定域名（或纯 IP）关联的全部变动事件，
 // 口径与 ListEventsByHost 一致，三类全兼容：
 // ① 新事件 host 列命中；② 旧事件 asset_key 前缀 "host|ip|port"（host 在前）；
@@ -51,8 +57,8 @@ func (s *Store) DeleteAssetsByHost(projectID, host string) ([]*model.Asset, int6
 // 返回删除条数。删除后事件详情弹窗与按域名聚合视图不再出现该资产。
 func (s *Store) DeleteEventsByHost(projectID, host string) (int64, error) {
 	res, err := s.db.Exec(`DELETE FROM asset_events WHERE project_id=? AND
-		(host=? OR asset_key LIKE ? OR (host='' AND asset_key LIKE ?))`,
-		projectID, host, host+"|%", "|"+host+"|%")
+		(host=? OR asset_key LIKE ? ESCAPE '\' OR (host='' AND asset_key LIKE ? ESCAPE '\'))`,
+		projectID, host, likeEscape(host)+"|%", likeEscape("|"+host+"|%"))
 	if err != nil {
 		return 0, err
 	}

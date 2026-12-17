@@ -60,6 +60,11 @@ func (o *OneForAllCollector) Collect(ctx context.Context, proj *model.Project, t
 	run := func(extra ...string) ([]byte, error) {
 		cmd := exec.CommandContext(cctx, path, buildArgs(extra...)...)
 		cmd.Dir = runDir
+		// v6.6.1：设置 WaitDelay——超时 Kill 只杀直接子进程，OneForAll（Python）会
+		// spawn 大量子工具，孙进程握住 stdout 管道时 CombinedOutput 的 Wait 永不返回，
+		// 整个扫描 goroutine 卡死、项目状态永远停在 running。WaitDelay 到期后强制
+		// 关闭管道并返回，保证 ctx 超时可收敛。
+		cmd.WaitDelay = 10 * time.Second
 		return cmd.CombinedOutput()
 	}
 	// 优先关闭爆破/指纹等耗时段（多数版本支持），失败则用默认参数重跑。
@@ -138,7 +143,9 @@ func findResultCSV(roots []string, host string, stdout []byte) []byte {
 			if count > 2000 {
 				return fs.SkipAll
 			}
-			if d.Name() == target || strings.Contains(d.Name(), "result_export") {
+			// v6.6.1：必须命中当前目标的文件名——原先 Contains("result_export") 会
+			// 命中历史扫描的其它域名 CSV（WalkDir 字典序更靠前），跨目标数据污染。
+			if d.Name() == target || (host != "" && strings.Contains(d.Name(), host) && strings.Contains(d.Name(), "result_export")) {
 				if data, rerr := os.ReadFile(p); rerr == nil && len(data) > 0 {
 					found = data
 					return fs.SkipAll

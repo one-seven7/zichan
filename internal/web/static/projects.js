@@ -32,8 +32,8 @@ async function viewProjects() {
         <button class="btn small primary" id="scan-${p.id}" onclick="triggerScan('${p.id}')">扫描</button>
         <button class="btn small" onclick="showProjectForm('${p.id}')">编辑</button>
         <button class="btn small" onclick="viewProjectDetail('${p.id}')">资产</button>
-        <button class="btn small" onclick="exportMenu('${p.id}','${esc(p.name)}')">导出</button>
-        <button class="btn small danger" onclick="deleteProject('${p.id}','${esc(p.name)}')">删除</button>
+        <button class="btn small" data-act="export-menu" data-id="${p.id}" data-arg-name="${esc(p.name)}">导出</button>
+        <button class="btn small danger" data-act="delete-project" data-id="${p.id}" data-arg-name="${esc(p.name)}">删除</button>
       </td></tr>`).join('')}
   </table></div>` : '<div class="empty">还没有项目，点击「新建项目」开始</div>'}
   <div id="modal"></div>`;
@@ -115,9 +115,11 @@ async function submitImport(ev, id) {
     if (res.probe_dead) parts.push(`不开活 ${res.probe_dead}`);
     toast('导入完成：' + parts.join(' / '));
     closeModal();
-    // 已在项目详情页则原地刷新资产列表，否则刷新当前视图。
-    if (typeof detail !== 'undefined' && detail.id === id) {
-      await viewProjectDetail(id);
+    // 已在项目详情页则原地刷新资产列表（v6.6.1：改走 reloadDetail 保留当前
+    // 搜索词/标签筛选/视图状态——原先 viewProjectDetail 会整体重置全部筛选），
+    // 否则刷新当前视图。
+    if (typeof detail !== 'undefined' && detail.id === id && typeof reloadDetail === 'function') {
+      reloadDetail(id);
     } else if (typeof render === 'function') {
       render();
     }
@@ -160,7 +162,12 @@ async function triggerScan(id) {
   try {
     await api(`/api/projects/${id}/scan`, { method: 'POST', body: '{}' });
     toast('扫描已启动，可稍后刷新查看结果');
-    setTimeout(render, 800);
+    // v6.6.1：延迟刷新仅在「路由未变且无打开弹窗」时执行——原先无条件 800ms 后
+    // 整页重绘，会冲掉用户在这 800ms 内打开的编辑/导入弹窗及已输入内容。
+    const hashAtClick = location.hash;
+    setTimeout(() => {
+      if (location.hash === hashAtClick && (!$('#modal') || !$('#modal').innerHTML)) render();
+    }, 800);
   } catch (e) { toast(e.message, true); if (btn) { btn.disabled = false; btn.textContent = '扫描'; } }
 }
 

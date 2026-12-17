@@ -48,6 +48,8 @@ func (s *SubfinderCollector) runExternal(ctx context.Context, proj *model.Projec
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, path, "-d", tgt.Root, "-json", "-silent", "-all")
+	// v6.6.1：WaitDelay 保证超时后子进程树握住管道时 Scanner/Wait 仍可收敛。
+	cmd.WaitDelay = 10 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

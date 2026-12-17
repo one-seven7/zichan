@@ -84,7 +84,12 @@ func (c *IntelXCollector) Collect(ctx context.Context, proj *model.Project, tgt 
 	seen := map[string]bool{}
 	var assets []*model.Asset
 	for attempt := 0; attempt < 6; attempt++ {
-		time.Sleep(3 * time.Second)
+		// v6.6.1：轮询等待改为可被 ctx 取消（原 time.Sleep 不响应取消）。
+		select {
+		case <-ctx.Done():
+			return assets, nil
+		case <-time.After(3 * time.Second):
+		}
 		u := intelxAPI + "/intelligent/search/result?id=" + sr.ID + "&limit=500&statistics=0"
 		rreq, rerr := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
 		if rerr != nil {

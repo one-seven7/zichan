@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
 	"zichan/internal/config"
 	"zichan/internal/engine"
@@ -34,7 +33,7 @@ type Server struct {
 	Auth     *authManager   // 单账户登录认证（nil = 认证不可用，直接放行）
 	Updater  *update.Manager
 
-	cancels sync.Map // 项目 ID -> context.CancelFunc（进行中扫描的取消句柄）
+	cleanupStop chan struct{} // 事件保留期清理任务停止信号（StopCleanup 关闭）
 }
 
 // NewServer 构造 HTTP 服务。
@@ -57,7 +56,7 @@ func NewServer(st *store.Store, cfg *config.Config, pipe *engine.Pipeline) *Serv
 		fmt.Printf("更新模块初始化失败（在线更新不可用）: %v\n", err)
 		up = nil
 	}
-	return &Server{Store: st, Cfg: cfg, Pipeline: pipe, Tools: dl, Auth: auth, Updater: up, cancels: sync.Map{}}
+	return &Server{Store: st, Cfg: cfg, Pipeline: pipe, Tools: dl, Auth: auth, Updater: up}
 }
 
 // Handler 返回根路由。
@@ -79,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/projects/{id}/dict", s.handlePutImportDict)
 	mux.HandleFunc("PUT /api/projects/{id}/assets/{aid}", s.handleUpdateAssetTags)
 	mux.HandleFunc("GET /api/projects/{id}/assets/tags", s.handleListAssetTags)
+	mux.HandleFunc("GET /api/projects/{id}/assets/roots", s.handleProjectRoots)
 	mux.HandleFunc("GET /api/projects/{id}/assets/host/{host}", s.handleHostDetail)
 	mux.HandleFunc("POST /api/projects/{id}/assets/delete", s.handleDeleteAsset)
 	mux.HandleFunc("GET /api/diff", s.handleMultiDiff)
@@ -120,6 +120,11 @@ func (s *Server) Handler() http.Handler {
 // 直接断开连接，也不让 goroutine 崩掉整个进程。
 func logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// v6.6.1：API 请求体限 2MB（原先全库无 MaxBytesReader，匿名登录接口可被
+		// 超大 body 打 OOM；2MB 足够 5000 条导入 + JSON 开销）。
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: 200}
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		defer func() {

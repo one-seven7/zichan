@@ -95,6 +95,16 @@ func (d *DNSBruteCollector) Collect(ctx context.Context, proj *model.Project, tg
 		dict = DictLines("data") // 兜底：默认布局数据库在 data/ 下，自定义字典随目录加载
 	}
 	r := NewDNSResolver(maxInt(1, opt.DNSConcurrency), 5*time.Second)
+	// v6.6.1：先探测泛解析——泛解析域名下字典 1538 项会全部「解析成功」，
+	// 全部挤进候选主机池又在 resolve 阶段被丢弃，纯浪费一整轮全字典解析。
+	// 探测到泛解析池时直接跳过爆破（泛解析子域由 resolve 阶段过滤）。
+	if wc := r.DetectWildcard(ctx, tgt.Root); len(wc) > 0 {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+		opt.Logf("[dnsbrute] %s 检测到泛解析（随机子域可解析），跳过字典爆破", tgt.Root)
+		return nil, nil
+	}
 	var hosts []string
 	for _, w := range dict {
 		hosts = append(hosts, w+"."+tgt.Root)

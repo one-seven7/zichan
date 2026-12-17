@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,15 @@ func crtshLookup(ctx context.Context, root, logPrefix string, opt Options) []str
 		crtshCacheMu.Unlock()
 		return e.names
 	}
+	// v6.6.1：过期条目顺手淘汰（原先只判 TTL 永不删除，map 随扫过的根域无界增长，
+	// 每条可能是数千域名的 slice，长期运行内存泄漏）。超量时全量清一次过期项。
+	if len(crtshCache) > 128 {
+		for k, e := range crtshCache {
+			if time.Since(e.cachedAt) >= crtshCacheTTL {
+				delete(crtshCache, k)
+			}
+		}
+	}
 	crtshCacheMu.Unlock()
 
 	names := crtshQuery(ctx, root, logPrefix, opt)
@@ -60,7 +70,7 @@ func crtshLookup(ctx context.Context, root, logPrefix string, opt Options) []str
 
 // crtshQuery 实际请求 crt.sh：45s 超时（crt.sh 出名地慢），失败重试一次。
 func crtshQuery(ctx context.Context, root, logPrefix string, opt Options) []string {
-	url := fmt.Sprintf("https://crt.sh/?q=%%25.%s&output=json", root)
+	url := fmt.Sprintf("https://crt.sh/?q=%%25.%s&output=json", url.QueryEscape(root))
 	client := &http.Client{Timeout: 45 * time.Second}
 	var body []byte
 	var lastErr error
@@ -112,7 +122,9 @@ func crtshQuery(ctx context.Context, root, logPrefix string, opt Options) []stri
 		// name_value 可能包含换行分隔的多个域名（SAN）。
 		for _, name := range strings.Split(r.NameValue, "\n") {
 			name = SanitizeHost(name)
-			if name == "" || !strings.HasSuffix(name, root) || name == root {
+			// v6.6.1：改用 rootSuffix（点号边界正确）——HasSuffix 会把
+			// notexample.com / evil-example.com 误判为 example.com 的子域。
+			if name == "" || !rootSuffix(name, root) || name == root {
 				continue
 			}
 			if seen[name] {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -78,6 +79,8 @@ func (n *NaabuCollector) scanOne(ctx context.Context, path, ip string, opt Optio
 		args = append(args, "-sct")
 	}
 	cmd := exec.CommandContext(cctx, path, args...)
+	// v6.6.1：WaitDelay 保证超时后子进程树握住管道时 Scanner/Wait 仍可收敛。
+	cmd.WaitDelay = 10 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -111,16 +114,39 @@ func (n *NaabuCollector) scanOne(ctx context.Context, path, ip string, opt Optio
 	return dedupPorts(ports), nil
 }
 
-// portListArg 把端口列表转为 naabu -p 参数。
-// 列表为空时回退内置默认端口表（原先回退 "top-100"，与内置扫描口径不一致、
-// 会导致装了 naabu 反而比内置扫得少；设置页自定义端口范围时列表已展开传入）。
+// portListArg 把端口列表折叠为 naabu 的 -p 参数（连续端口折叠为 a-b 区段）。
+// v6.6.1 修复：全端口 65535 个逐个逗号拼接会生成 ~39 万字符的单个 argv，
+// 超出 Linux E2BIG / Windows 32K 命令行上限导致外部工具必然启动失败；
+// naabu -p 原生支持 a-b 区段语法，折叠后全端口仅 "1-65535"。
+// 列表为空时回退内置默认端口表（口径与内置扫描一致）。
 func portListArg(ports []int) string {
 	if len(ports) == 0 {
 		ports = TopPorts
 	}
-	parts := make([]string, 0, len(ports))
-	for _, p := range ports {
-		parts = append(parts, strconv.Itoa(p))
+	return collapsePortRanges(ports)
+}
+
+// collapsePortRanges 排序去重后把连续端口折叠为 "a-b" 区段（逗号分隔）。
+func collapsePortRanges(ports []int) string {
+	sorted := append([]int(nil), ports...)
+	sort.Ints(sorted)
+	var parts []string
+	start, prev := sorted[0], sorted[0]
+	flush := func() {
+		if start == prev {
+			parts = append(parts, strconv.Itoa(start))
+		} else {
+			parts = append(parts, strconv.Itoa(start)+"-"+strconv.Itoa(prev))
+		}
 	}
+	for _, p := range sorted[1:] {
+		if p == prev+1 {
+			prev = p
+			continue
+		}
+		flush()
+		start, prev = p, p
+	}
+	flush()
 	return strings.Join(parts, ",")
 }

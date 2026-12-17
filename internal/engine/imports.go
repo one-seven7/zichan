@@ -1,9 +1,11 @@
-// Package engine 实现扫描流水线编排、资产变动对比与定时监控调度器。
+// Package engine: import-asset probe orchestration (engine side of the import feature).
+// v6.6.1 fixes two defects that made the v6.5 goal unreachable:
+//   (1) inherited ports never worked: SanitizeHost strips ":port" tails and the real
+//       port lives in a.Port -- inherit directly from a.Port now.
+//   (2) probe products all have port>0 while imported base rows are port=0, so the
+//       first rescan always marked base rows removed. Base rows are re-emitted from
+//       this round's DNS result (domains only when resolved; IP entries always).
 package engine
-
-// 导入资产存活验证（v6.5，引擎侧编排）：
-// 重扫末段对本项目的导入资产（source 含 import）做 DNS 解析 + TCP 端口扫描 +
-// HTTP 指纹探测，产物并入本轮扫描集合参与 diff，从根上消除「导入资产被误判下线」。
 
 import (
 	"context"
@@ -15,29 +17,27 @@ import (
 	"zichan/internal/model"
 )
 
-// importsTargetRoot 导入资产扫描产物的归属根标记（资产 Root=imports，前端列表里独立分组可见）。
+// importsTargetRoot marks probe products (Root=imports grouping in frontend).
 const importsTargetRoot = "imports"
 
-// importsProbeLimit 导入资产探测上限（与 store.importsProbeLimit 同口径）。
+// importsProbeLimit caps how many import rows are probed per round (same as store).
 const importsProbeLimit = 1000
 
-// probeChunkSize 探测分批大小（每批之间检查 ctx，避免大批量导入时无法及时取消）。
+// probeChunkSize chunks the probe loop so ctx cancellation stays responsive.
 const probeChunkSize = 200
 
-// ProbeResult 单条导入资产的探测结果（预留给前端展示导入验证报告）。
-type ProbeResult struct {
-	Host      string
-	IP        string
-	IsIP      bool
-	Alive     bool     // 域名 DNS 解析成功 / IP 条目直接视为存活
-	IPs       []string // 域名解析出的 IP（域名形态）
-	OpenPorts []int    // TCP 开放端口（含从导入条目继承的端口尾巴）
+// importEntry 一条导入资产的探测归类：host 为探测目标（域名或 IP），
+// root 沿用原导入行 Root（基础行避免 Root 变化误报 changed），
+// inherited 为该 host 各导入行携带的端口（聚合去重）。
+type importEntry struct {
+	host      string
+	root      string
+	isIP      bool
+	inherited []int
 }
 
-// ProbeImportAssets 对导入资产（域名/IP 混排）做存活验证 + 端口扫描 + HTTP 指纹。
-// 返回本轮探测产物（Root=imports、Source=import），由调用方并入本轮扫描集合。
-// 域名：DNS 解析成功 → 继承导入端口 + TopPorts 快扫 → HTTP 指纹；
-// IP：TCP 快扫 → HTTP 指纹。
+// ProbeImportAssets probes imported assets (DNS + TCP ports + HTTP fingerprint)
+// and returns products + re-emitted base rows to merge into this round's asset set.
 func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, opt collect.Options) []*model.Asset {
 	imported, err := p.Store.ListImportAssets(proj.ID, importsProbeLimit)
 	if err != nil {
@@ -49,32 +49,28 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 	}
 	logLine(proj.Name, fmt.Sprintf("[导入探测] 开始验证导入资产 %d 条（DNS 解析 + 端口扫描）", len(imported)))
 
-	// 按形态归类：域名（strip 端口尾巴）/ 裸 IP / host:port（继承端口）。
-	type entry struct {
-		host      string
-		isIP      bool
-		inherited []int // 导入条目自带的端口尾巴
-	}
-	seen := map[string]bool{}
-	var entries []*entry
+	var entries []*importEntry
 	for _, a := range imported {
-		raw := collect.SanitizeHost(a.Host)
-		if raw == "" {
+		host := collect.SanitizeHost(a.Host)
+		if host == "" {
 			continue
 		}
-		host, portStr, isIP, port := collect.SplitHostPort(raw)
-		if seen[host+":"+portStr] {
+		_, _, isIP, _ := collect.SplitHostPort(host)
+		if e := findEntry(entries, host); e != nil {
+			// 同 host 的端口行：把端口并入继承列表（去重）。
+			if a.Port > 0 && !containsInt(e.inherited, a.Port) {
+				e.inherited = append(e.inherited, a.Port)
+			}
 			continue
 		}
-		seen[host+":"+portStr] = true
-		e := &entry{host: host, isIP: isIP}
-		if port > 0 {
-			e.inherited = []int{port}
+		e := &importEntry{host: host, root: a.Root, isIP: isIP}
+		if a.Port > 0 {
+			e.inherited = append(e.inherited, a.Port)
 		}
 		entries = append(entries, e)
 	}
 
-	// 1. 域名批量 DNS 解析（复用扫描的解析器并发配置）。
+	// DNS resolve domain entries.
 	resolver := collect.NewDNSResolver(maxInt(1, opt.DNSConcurrency), 5*time.Second)
 	var domainHosts []string
 	for _, e := range entries {
@@ -91,8 +87,32 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 		}
 	}
 
-	// 2. 逐条探测：域名取解析 IP 扫端口，IP 直接扫端口；再对每个开放端口做 HTTP 指纹。
+	// Base rows: keep imported base rows alive across rescans (P0-3 fix).
 	var assets []*model.Asset
+	for _, e := range entries {
+		ips := dnsMap[e.host]
+		if e.isIP {
+			ips = []string{e.host}
+		}
+		if len(ips) == 0 {
+			continue
+		}
+		if len(ips) > 3 {
+			ips = ips[:3]
+		}
+		for _, ip := range ips {
+			assets = append(assets, &model.Asset{
+				ProjectID: proj.ID,
+				Root:      e.root,
+				Host:      e.host,
+				IP:        ip,
+				Port:      0,
+				Source:    collect.SrcImport,
+			})
+		}
+	}
+
+	// Port probing (chunked, ctx-aware).
 	httpSem := make(chan struct{}, maxInt(1, opt.HTTPConcurrency))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -117,8 +137,11 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 			if e.isIP {
 				ips = []string{e.host}
 			}
+			if len(ips) == 0 {
+				continue
+			}
 			if len(ips) > 3 {
-				ips = ips[:3] // 多 IP 域名截断前 3 个（CDN 场景 IP 众多，避免探测爆炸）
+				ips = ips[:3]
 			}
 			for _, ip := range ips {
 				ip := ip
@@ -140,14 +163,12 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 	}
 	wg.Wait()
 	if n := len(assets); n > 0 {
-		logLine(proj.Name, fmt.Sprintf("[导入探测] 导入资产存活验证产出 %d 条端口资产，已并入本轮扫描集合", n))
+		logLine(proj.Name, fmt.Sprintf("[导入探测] 存活验证产出 %d 条（含基础行），已并入本轮扫描集合", n))
 	}
 	return assets
 }
 
-// importPortAsset 对 host:port 产出资产（Source=import）。仅 Web 常见端口做 HTTP
-// 指纹探测（非 Web 端口直接记纯端口资产，避免探测爆炸）；HTTP 探测失败时仍产出
-// 纯端口资产（端口开放本身即存活证据）；ctx 贯穿探测可及时取消。
+// importPortAsset builds the asset for an open host:port (Source=import).
 func importPortAsset(ctx context.Context, projID, root, host, ip string, port int, timeout time.Duration) []*model.Asset {
 	a := &model.Asset{
 		ProjectID: projID,
@@ -166,10 +187,30 @@ func importPortAsset(ctx context.Context, projID, root, host, ip string, port in
 	return []*model.Asset{a}
 }
 
-// maxInt 返回较大值（engine 包内复用）。
+// maxInt returns the larger of two ints.
 func maxInt(a, b int) int {
 	if a > b {
 		return a
 	}
 	return b
+}
+
+// findEntry 按探测主机名查找已归类的导入条目（聚合同 host 多行）。
+func findEntry(entries []*importEntry, host string) *importEntry {
+	for _, e := range entries {
+		if e.host == host {
+			return e
+		}
+	}
+	return nil
+}
+
+// containsInt 判断列表是否包含指定端口。
+func containsInt(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }

@@ -115,18 +115,24 @@ func (s *Store) ListProjects() ([]*model.Project, error) {
 }
 
 // DeleteProject 删除项目及其关联数据（资产/事件/运行记录）。
+// v6.6.1：四条 DELETE 包进单事务，中途失败整体回滚，不再留半删除状态。
 func (s *Store) DeleteProject(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // Commit 成功后 Rollback 为 no-op
 	for _, stmt := range []string{
 		`DELETE FROM assets WHERE project_id=?`,
 		`DELETE FROM asset_events WHERE project_id=?`,
 		`DELETE FROM scan_runs WHERE project_id=?`,
 		`DELETE FROM projects WHERE id=?`,
 	} {
-		if _, err := s.db.Exec(stmt, id); err != nil {
+		if _, err := tx.Exec(stmt, id); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpdateProjectStatusCAS 以 CAS 方式抢占扫描权：仅当状态非 running 时置为 running。
@@ -143,10 +149,12 @@ func (s *Store) UpdateProjectStatusCAS(id, from, to string) (bool, error) {
 
 // ResetStuckScans 启动时复位异常中断的扫描状态：程序崩溃/断电/panic 兜底失败
 // 可能把项目卡在 running（CAS 抢占永远失败、无法再次扫描），scan_runs 也永远 running。
-// 正常重启时库中无 running 状态，本操作为幂等空操作。返回复位的项目数。
+// v6.6.1：同时复位存量 'error' 状态（旧版本 fail 路径会把项目置 error 且无复位路径，
+// 导致项目永久无法再扫描；新版本 fail 已直接置回 idle，本迁移只清历史残留）。
+// 正常重启时库中无 running/error 状态，本操作为幂等空操作。返回复位的项目数。
 func (s *Store) ResetStuckScans() (int, error) {
 	now := fmtTime(time.Now())
-	res, err := s.db.Exec(`UPDATE projects SET status='idle', updated_at=? WHERE status='running'`, now)
+	res, err := s.db.Exec(`UPDATE projects SET status='idle', updated_at=? WHERE status IN ('running','error')`, now)
 	if err != nil {
 		return 0, err
 	}

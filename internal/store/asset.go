@@ -150,8 +150,13 @@ func assetWhere(projectID, root, host, tag string, onlyActive bool) (string, []a
 	conds := []string{"project_id=?"}
 	args := []any{projectID}
 	if root != "" {
-		conds = append(conds, "root=?")
-		args = append(args, root)
+		// "__none__" 是前端目标下拉「未归属」的哨兵值（root='' 无法区分「未筛选」）。
+		if root == "__none__" {
+			conds = append(conds, "root=''")
+		} else {
+			conds = append(conds, "root=?")
+			args = append(args, root)
+		}
 	}
 	if host != "" {
 		conds = append(conds, "(host LIKE ? OR ip LIKE ?)")
@@ -438,20 +443,16 @@ func (s *Store) ImportDomains(projectID string, entries []model.Asset) (int, err
 	if len(entries) == 0 {
 		return 0, nil
 	}
-	added := 0
+	// v6.6.1：改为批量事务 upsert（原实现逐条 SELECT+INSERT 共 2N 次往返且无事务，
+	// 最多 5000 条导入在 HTTP 同步路径上明显偏慢）。语义与逐条 UpsertAsset 一致。
+	ptrs := make([]*model.Asset, 0, len(entries))
 	for i := range entries {
 		a := entries[i]
 		a.ProjectID = projectID
 		a.Source = "import"
-		inserted, err := s.UpsertAsset(&a)
-		if err != nil {
-			return added, err
-		}
-		if inserted {
-			added++
-		}
+		ptrs = append(ptrs, &a)
 	}
-	return added, nil
+	return s.UpsertAssetsBatch(ptrs)
 }
 
 // batchChunkSize 批量查询/写入的分片大小：SQLite 默认 999 绑定参数上限，
@@ -459,7 +460,8 @@ func (s *Store) ImportDomains(projectID string, entries []model.Asset) (int, err
 const batchChunkSize = 200
 
 // GetAssetsByKeys 按业务键批量查询资产（分批 OR 键组替代逐条 SELECT，大项目入库提速）。
-// 返回 map["host|ip|port|service"]*Asset。
+// 返回 map 键序：host|port|ip|service（diff.go 的 assetStoreKey 与 web 层去重键同序，
+// v6.6.1 修正注释——原注释写的是 host|ip|port|service，与实现不符）。
 func (s *Store) GetAssetsByKeys(projectID string, keys []model.AssetKey) (map[string]*model.Asset, error) {
 	out := map[string]*model.Asset{}
 	for start := 0; start < len(keys); start += batchChunkSize {
@@ -625,8 +627,10 @@ func (s *Store) MarkAssetsRemovedBatch(projectID string, keys []model.AssetKey) 
 }
 
 // UpdateAssetTagsNote 更新资产的人工标签与备注（tags 逗号分隔；扫描 upsert 不覆盖这两列）。
-func (s *Store) UpdateAssetTagsNote(id int64, tags, note string) error {
-	res, err := s.db.Exec(`UPDATE assets SET tags=?, note=? WHERE id=?`, tags, note, id)
+// v6.6.1：加 project_id 条件——原实现按全局资产 id 更新，可用任意合法项目 id
+// 跨项目修改其他项目的资产，破坏项目隔离语义。
+func (s *Store) UpdateAssetTagsNote(projectID string, id int64, tags, note string) error {
+	res, err := s.db.Exec(`UPDATE assets SET tags=?, note=? WHERE id=? AND project_id=?`, tags, note, id, projectID)
 	if err != nil {
 		return err
 	}
@@ -635,6 +639,36 @@ func (s *Store) UpdateAssetTagsNote(id int64, tags, note string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ProjectRoots 项目的归属目标清单（前端目标筛选下拉用）。
+type ProjectRoots struct {
+	Roots      []string `json:"roots"`      // 非空 root，升序
+	Unassigned bool     `json:"unassigned"` // 是否存在 root='' 的资产（前端渲染「未归属」项）
+}
+
+// ListProjectRoots 拉取项目内出现过的全部归属目标（DISTINCT root，升序），
+// 并标记是否存在未归属（root=''）资产。供目标筛选下拉使用——原先前端只从当前
+// 页 500 条里取值，资产多时后面的目标永远不会出现在下拉里。
+func (s *Store) ListProjectRoots(projectID string) (*ProjectRoots, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT root FROM assets WHERE project_id=? ORDER BY root`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := &ProjectRoots{Roots: []string{}}
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		if r == "" {
+			out.Unassigned = true
+			continue
+		}
+		out.Roots = append(out.Roots, r)
+	}
+	return out, rows.Err()
 }
 
 // ListAssetTags 项目内全部已使用的标签（去重排序）。

@@ -57,7 +57,7 @@ func (s *Server) handleUpdateAssetTags(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "备注超限（2000 字符）")
 		return
 	}
-	if err := s.Store.UpdateAssetTagsNote(aid, tags, strings.TrimSpace(body.Note)); err != nil {
+	if err := s.Store.UpdateAssetTagsNote(pathID(r), aid, tags, strings.TrimSpace(body.Note)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -116,6 +116,12 @@ func (s *Server) handleMultiDiff(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "最多支持 8 个项目对比")
 		return
 	}
+	// v6.6.1：限制每项目拉取上限（可 ?limit= 覆盖，硬上限 20000）——原先 1,000,000
+	// 全量拉取 + 前端一次性渲染，两项目各数万域名时页面冻结数秒。
+	limit := atoi(q.Get("limit"), 5000)
+	if limit > 20000 {
+		limit = 20000
+	}
 	// 逐项目拉有效资产，聚合域名矩阵。
 	type projInfo struct{ id, name string }
 	infos := make([]projInfo, 0, len(projIDs))
@@ -127,7 +133,7 @@ func (s *Server) handleMultiDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		infos = append(infos, projInfo{id: pid, name: p.Name})
-		assets, _, err := s.Store.ListAssets(pid, "", "", "", true, 1000000, 0)
+		assets, _, err := s.Store.ListAssets(pid, "", "", "", true, limit, 0)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -203,8 +209,9 @@ func (s *Server) handleMultiDiff(w http.ResponseWriter, r *http.Request) {
 const settingEventRetention = "event_retention_days"
 
 // StartEventCleanup 启动事件保留期后台清理（每 30 分钟检查一次；保留天数来自设置）。
-// 启动时立即执行一次，改完设置尽快生效。
+// 启动时立即执行一次，改完设置尽快生效。StopCleanup 可停止（优雅退出覆盖）。
 func (s *Server) StartEventCleanup() {
+	s.cleanupStop = make(chan struct{})
 	go func() {
 		run := func() {
 			v, err := s.Store.GetSetting(settingEventRetention)
@@ -228,12 +235,23 @@ func (s *Server) StartEventCleanup() {
 		run()
 		ticker := time.NewTicker(30 * time.Minute)
 		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		for {
+			select {
+			case <-s.cleanupStop:
+				return
+			case <-ticker.C:
+				run()
+			}
 		}
 	}()
 }
 
+// StopCleanup 停止事件保留期后台清理任务（优雅退出时调用）。
+func (s *Server) StopCleanup() {
+	if s.cleanupStop != nil {
+		close(s.cleanupStop)
+	}
+}
 // ---------- 域名详情（点击资产列表域名查看全部明细） ----------
 
 // handleHostDetail GET /api/projects/{id}/assets/host/{host}
@@ -274,4 +292,17 @@ func (s *Server) handleHostDetail(w http.ResponseWriter, r *http.Request) {
 		"assets":  assets,
 		"events":  events,
 	})
+}
+
+// handleProjectRoots GET /api/projects/{id}/assets/roots
+// 返回项目内出现过的全部归属目标（DISTINCT root 升序）+ 是否存在未归属资产。
+// v6.6.1 新增：原先前端只从当前页 500 条里取值构建下拉，资产多时后面的目标
+// 永远不会出现在下拉里；「未归属」选中后会发 root=未归属 查不到任何行。
+func (s *Server) handleProjectRoots(w http.ResponseWriter, r *http.Request) {
+	roots, err := s.Store.ListProjectRoots(pathID(r))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, roots)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"zichan/internal/model"
@@ -60,7 +61,7 @@ func (c *URLScanCollector) Collect(ctx context.Context, proj *model.Project, tgt
 	if tgt.IsIP {
 		q = "ip:" + root
 	}
-	u := urlscanSearchAPI + "?q=" + q + "&size=500"
+	u := urlscanSearchAPI + "?q=" + url.QueryEscape(q) + "&size=500"
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

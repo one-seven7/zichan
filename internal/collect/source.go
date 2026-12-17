@@ -3,7 +3,6 @@ package collect
 import (
 	"context"
 	"sync"
-	"time"
 
 	"zichan/internal/model"
 )
@@ -186,15 +185,6 @@ func RunHTTPSource(ctx context.Context, proj *model.Project, tgt *Target, enable
 	return assets
 }
 
-// RunFOFASource 运行 FOFA 采集（保留兼容入口）。
-func RunFOFASource(ctx context.Context, proj *model.Project, tgt *Target, enabled []string, opt Options, email, key string) []*model.Asset {
-	assets, err := RunCyberspaceSources(ctx, proj, tgt, enabled, opt, map[string]string{"fofa_email": email, "fofa_key": key})
-	if err != nil {
-		return nil
-	}
-	return assets
-}
-
 // RunCyberspaceSources 运行网络空间测绘类采集器
 // （fofa/hunter/quake/zoomeye/censys/shodan），
 // keys 为各平台凭据映射（缺失时对应采集器自行提示跳过）。
@@ -231,44 +221,6 @@ func RunCyberspaceSources(ctx context.Context, proj *model.Project, tgt *Target,
 	return out, nil
 }
 
-// HookSources 将设置表中的测绘平台 key 同步到注册表中的全局采集器实例，
-// 供未来经注册表直接取用的路径读取凭据（当前测绘源走 RunCyberspaceSources 显式传参）。
-func HookSources(get func(name string) string) {
-	if get == nil {
-		return
-	}
-	if c, ok := Get(SrcHunter); ok {
-		if hc, ok2 := c.(*HunterCollector); ok2 {
-			hc.Key = get("hunter_key")
-		}
-	}
-	if c, ok := Get(SrcQuake); ok {
-		if qc, ok2 := c.(*QuakeCollector); ok2 {
-			qc.Token = get("quake_token")
-		}
-	}
-	if c, ok := Get(SrcZoomEye); ok {
-		if zc, ok2 := c.(*ZoomEyeCollector); ok2 {
-			zc.Key = get("zoomeye_key")
-		}
-	}
-	if c, ok := Get(SrcCensys); ok {
-		if cc, ok2 := c.(*CensysCollector); ok2 {
-			cc.ID = get("censys_id")
-			cc.Secret = get("censys_secret")
-		}
-	}
-	if c, ok := Get(SrcShodan); ok {
-		if sc, ok2 := c.(*ShodanCollector); ok2 {
-			sc.Key = get("shodan_key")
-		}
-	}
-}
-
-// timeoutSeconds 便于在秒与 Duration 间换算。
-func timeoutSeconds(sec int) time.Duration {
-	if sec <= 0 {
-		return 8 * time.Second
-	}
-	return time.Duration(sec) * time.Second
-}
+// （RunSubdomainSources 内部按需新建采集器实例，注册表仅作按名取用兜底，
+// 凭据均走显式传参，无需锁外写共享实例——v6.6.1 删除 HookSources 的原
+// 数据竞争：Get() 取 RLock 后在锁外写共享采集器实例字段，并发扫描构成竞争。）

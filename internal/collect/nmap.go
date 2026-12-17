@@ -138,16 +138,16 @@ func nmapTruncStr(s string, n int) string {
 
 // runExternal 调用外部 nmap -sV：stdin 传 IP 列表（-iL -），XML 输出解析指纹。
 func (n *NmapCollector) runExternal(ctx context.Context, path string, proj *model.Project, tgt *Target, opt Options) ([]*model.Asset, error) {
-	ports := make([]string, 0, len(opt.TopPorts))
-	for _, p := range opt.TopPorts {
-		ports = append(ports, strconv.Itoa(p))
-	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	// v6.6.1：-p 参数改用 a-b 区段折叠（原逐个逗号拼接在全端口 port_range 下
+	// 超出单参数长度上限，外部 nmap 必然启动失败）。
 	args := []string{"-sV", "--open", "-Pn", "-T3",
-		"-p", strings.Join(ports, ","), "-iL", "-", "-oX", "-",
+		"-p", collapsePortRanges(opt.TopPorts), "-iL", "-", "-oX", "-",
 		"--host-timeout", "120s"}
 	cmd := exec.CommandContext(cctx, path, args...)
+	// v6.6.1：WaitDelay 保证超时后子进程树握住管道时 Run 仍可收敛。
+	cmd.WaitDelay = 10 * time.Second
 	cmd.Stdin = strings.NewReader(strings.Join(tgt.IPs, "\n") + "\n")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

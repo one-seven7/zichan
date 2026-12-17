@@ -187,16 +187,6 @@ func probeOne(ctx context.Context, client *http.Client, pr Probe, projID, root s
 	return a
 }
 
-// PortfromURL 从 URL 提取端口（备用）。
-func PortfromURL(raw string) int {
-	if i := strings.LastIndex(raw, ":"); i >= 0 {
-		if n := atoi(raw[i+1:]); n > 0 {
-			return n
-		}
-	}
-	return 0
-}
-
 // readTitle 流式读取前 n 字节提取 <title>。
 // 页面可能是 UTF-8 / GBK / Big5 等编码：先在原字节上大小写不敏感地定位
 // <title>…</title> 并提取原文，再依据 meta charset / 字节特征解码为 UTF-8
@@ -290,6 +280,9 @@ func (h *HTTPProbeCollector) runExternal(ctx context.Context, path string, proj 
 		args = append(args, "-screenshot", "-storage-dir", opt.ScreenshotDir)
 	}
 	cmd := exec.CommandContext(cctx, path, args...)
+	// v6.6.1：WaitDelay 保证 ctx 超时后即使子进程树（headless Chrome 等）握住
+	// stdout 管道，Wait/Scanner 也能在延迟窗口后收敛，扫描 goroutine 不再挂死。
+	cmd.WaitDelay = 10 * time.Second
 	cmd.Stdin = strings.NewReader(strings.Join(urls, "\n"))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
