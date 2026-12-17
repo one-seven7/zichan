@@ -1,7 +1,7 @@
 /* zichan 前端：项目详情（资产列表 + 扫描记录 + 标签备注 + 扫描进度） */
 
 let detail = { showRemoved: false, view: 'agg', tag: '' };
-let progressTimer = null;
+/* progressTimer 声明移至 app.js（v6.6.1：路由切换时统一清理，防泄漏与视图劫持）。 */
 
 /* viewProjectDetail 项目详情入口（hash 路由 #/project/<id>）。
    此前详情页不写 hash：从项目列表进入时 URL 仍是 #/projects，
@@ -63,10 +63,11 @@ function tagsCell(a, isAgg) {
   const noteTip = note ? ` title="${esc(note)}"` : '';
   const noteMark = note ? '📝' : '';
   return `${chips}<span class="muted"${noteTip}>${noteMark}</span>
-    <a class="link" style="font-size:12px;margin-left:4px" onclick="showTagEdit(${a.id},'${esc(tags)}','${esc(note)}')">✏️</a>`;
+    <a class="link" style="font-size:12px;margin-left:4px;cursor:pointer" data-act="tag-edit" data-id="${a.id}" data-tags="${esc(tags)}" data-note="${esc(note)}">✏️</a>`;
 }
 
 async function renderDetail(id, q, root) {
+  const seq = renderSeq; // v6.6.1：快速切路由时旧响应不覆盖新视图
   const params = new URLSearchParams({ limit: '500' });
   if (q) params.set('q', q);
   if (root) params.set('root', root);
@@ -74,11 +75,14 @@ async function renderDetail(id, q, root) {
   if (detail.showRemoved) params.set('active', '0');
   const agg = detail.view === 'agg';
   if (agg) params.set('agg', '1');
-  const [p, assets, runs] = await Promise.all([
+  const [p, assets, runs, rootsData] = await Promise.all([
     api('/api/projects/' + id),
     api(`/api/projects/${id}/assets?` + params.toString()),
     api(`/api/projects/${id}/runs?limit=20`),
+    api(`/api/projects/${id}/assets/roots`),
   ]);
+  if (typeof renderSeq !== 'undefined' && seq !== renderSeq) return; // v6.6.1 守卫
+  if (seq !== renderSeq) return; // v6.6.1：快速切路由时旧响应不覆盖新视图
   detail.name = p.name || ''; // 缓存项目名（删除确认弹窗展示用）
   // 扫描进行中：启动进度轮询（3s），结束自动刷新；未在扫描则停止轮询。
   clearInterval(progressTimer);
@@ -94,6 +98,9 @@ async function renderDetail(id, q, root) {
       <div style="background:var(--bg);border-radius:4px;height:8px;overflow:hidden">
         <div style="width:${pct}%;height:100%;background:var(--accent);transition:width .6s"></div></div></div>`;
     progressTimer = setInterval(async () => {
+      // v6.6.1：离开详情页（hash 不再是本项目）时停止轮询，防止扫描结束时把用户
+      // 当前所在页面劫持回旧详情页（与 app.js render() 的统一清理双保险）。
+      if (!location.hash.startsWith('#/project/' + id)) { clearInterval(progressTimer); progressTimer = null; return; }
       try {
         const rs = await api(`/api/projects/${id}/runs?limit=1`);
         const cur = (rs || []).find((r) => r.status === 'running');
@@ -106,7 +113,14 @@ async function renderDetail(id, q, root) {
     }, 3000);
   }
   const items = assets.items || [];
-  const roots = [...new Set(items.map((a) => a.root || '未归属'))];
+  // v6.6.1：下拉改由后端 roots 接口提供全量目标（原先只从当前页 500 条取值构建，
+  // 资产多时后面的目标永远不会出现在下拉里）；「未归属」用 __none__ 哨兵——
+  // 原先发送 root=未归属 是拿字面量做精确匹配，必然查不到任何行、列表清空。
+  const rootOpts = [];
+  if (rootsData && Array.isArray(rootsData.roots)) {
+    for (const r of rootsData.roots) rootOpts.push([r, r]);
+  }
+  if (rootsData && rootsData.unassigned) rootOpts.push(['__none__', '未归属']);
   const allTags = assets.tags || [];
   let rows;
   if (agg) {
@@ -150,7 +164,7 @@ async function renderDetail(id, q, root) {
     <span style="flex:1"></span>
     <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter')reloadDetail('${id}')">
     <select id="rootSel" onchange="reloadDetail('${id}')"><option value="">全部目标</option>
-      ${roots.map((r) => `<option ${r === root ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select>
+      ${rootOpts.map(([v, label]) => `<option value="${esc(v)}" ${v === root ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
     <select id="tagSel" onchange="filterByTag('${id}')"><option value="">全部标签</option>
       ${allTags.map((t) => `<option value="${esc(t)}" ${t === detail.tag ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
     <button class="btn small" onclick="reloadDetail('${id}')">搜索</button>
@@ -184,11 +198,15 @@ async function renderDetail(id, q, root) {
 function hostLink(a) {
   const name = a.host || a.ip || '-';
   const key = a.host || a.ip || '';
-  const site = a.scheme && a.host
-    ? ` <a class="link host-act" title="打开站点" href="${a.scheme}://${esc(a.host)}${a.port ? ':' + a.port : ''}" target="_blank">↗</a>`
+  // v6.6.1：scheme 白名单——scheme 来自外部测绘平台响应字段，进 href 前只放行 http/https。
+  const safeScheme = /^https?$/.test(a.scheme || '') ? a.scheme : '';
+  const site = safeScheme && a.host
+    ? ` <a class="link host-act" title="打开站点" href="${safeScheme}://${esc(a.host)}${a.port ? ':' + a.port : ''}" target="_blank">↗</a>`
     : '';
-  const del = ` <a class="link host-act" title="删除该资产（连同其变动事件）" onclick="showDeleteConfirm('${esc(key)}')">🗑️</a>`;
-  return `<a class="link host-name" title="点击查看 ${esc(name)} 的全部明细" onclick="showHostDetail('${esc(detail.id)}','${esc(key)}')">${esc(name)}</a>${site}${del}`;
+  // v6.6.1：内联 onclick 拼接改为 data-act 委托（app.js actions），转义不再被
+  // HTML 属性解码二次还原，撇号名称/特殊字符 host 不再构成注入面。
+  const del = ` <a class="link host-act" title="删除该资产（连同其变动事件）" style="cursor:pointer" data-act="del-confirm" data-arg-host="${esc(key)}">🗑️</a>`;
+  return `<a class="link host-name" title="点击查看 ${esc(name)} 的全部明细" style="cursor:pointer" data-act="host-detail" data-pid="${esc(detail.id)}" data-arg-host="${esc(key)}">${esc(name)}</a>${site}${del}`;
 }
 
 /* showDeleteConfirm 手动删除二次确认弹窗（复用标签编辑的 modal 形态）。
@@ -201,7 +219,8 @@ function showDeleteConfirm(host) {
     <div class="modal" style="width:480px">
       <h3>删除资产</h3>
       <div class="muted" style="margin-bottom:10px">将删除项目「${esc(pname)}」中的 <b class="mono">${esc(host)}</b> 及其全部记录与变动事件，该操作不可恢复。</div>
-      <form onsubmit="return submitDeleteAsset(event,'${esc(host)}')">
+      <form onsubmit="return submitDeleteAsset(event)">
+        <input type="hidden" name="host" value="${esc(host)}">
         <div class="field"><label>删除原因（可选，记录到变动事件）</label>
           <input name="reason" placeholder="如：不属于本项目 / 误报"></div>
         <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>
@@ -211,9 +230,10 @@ function showDeleteConfirm(host) {
   </div>`;
 }
 
-/* submitDeleteAsset 提交手动删除并刷新列表。 */
-async function submitDeleteAsset(ev, host) {
+/* submitDeleteAsset 提交手动删除并刷新列表（host 从表单 hidden 字段取，不再拼进内联处理器）。 */
+async function submitDeleteAsset(ev) {
   ev.preventDefault();
+  const host = ev.target.host.value;
   const btn = $('#del-submit');
   if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
   try {
@@ -329,8 +349,12 @@ function renderHostDetail(host, d) {
   const cdn = rows.some((x) => x.cdn);
   const firstSeen = rows.map((x) => x.first_seen_at || '').filter(Boolean).sort()[0] || '';
   const lastSeen = rows.map((x) => x.last_seen_at || '').filter(Boolean).sort().pop() || '';
-  const ep = (x) => (x.scheme ? `${x.scheme}://${esc(x.host)}:${x.port}` : x.port ? `${esc(x.host || x.ip)}:${x.port}` : esc(x.host || x.ip));
-  const siteLinks = rows.filter((x) => x.scheme && x.host && x.port > 0)
+  const ep = (x) => {
+    // v6.6.1：scheme 白名单（scheme 来自外部测绘平台响应字段）。
+    const sch = /^https?$/.test(x.scheme || '') ? x.scheme : '';
+    return sch ? `${sch}://${esc(x.host)}:${x.port}` : x.port ? `${esc(x.host || x.ip)}:${x.port}` : esc(x.host || x.ip);
+  };
+  const siteLinks = rows.filter((x) => /^https?$/.test(x.scheme || '') && x.host && x.port > 0)
     .map((x) => `<a class="link" target="_blank" href="${x.scheme}://${esc(x.host)}:${x.port}">${ep(x)}</a>`).join('<br>') || '-';
   const epRows = rows.map((x) => `<tr>
     <td class="mono" title="${ep(x)}">${ep(x)}</td>

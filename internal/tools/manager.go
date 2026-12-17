@@ -576,19 +576,29 @@ func (m *Manager) extractPython(spec Spec, zipPath string) (string, error) {
 }
 
 // copyZipEntry 拷贝单个 zip 条目到目标路径。
+// v6.6.1：改为「先写临时文件再改名」的原子覆盖——原先直写最终路径（O_TRUNC），
+// 对已安装工具重复「下载安装」时若拷贝中途失败（磁盘满/CRC 错/进程被杀），
+// 旧二进制已被截断销毁，之前可用的版本永久丢失。
 func copyZipEntry(f *zip.File, dst string) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	tmp := dst + ".zc-tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, rc)
-	return err
+	_, copyErr := io.Copy(out, rc)
+	if closeErr := out.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		_ = os.Remove(tmp)
+		return copyErr
+	}
+	return os.Rename(tmp, dst)
 }
 
 // fileExists 路径存在且为普通文件。

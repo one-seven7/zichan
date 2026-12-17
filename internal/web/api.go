@@ -151,12 +151,14 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "该项目已有扫描正在进行")
 		return
 	}
-	// 扫描 ctx 注册进 Server.cancels：POST /api/projects/{id}/scan/stop 可取消
+	// 扫描 ctx 注册进共享注册表：POST /api/projects/{id}/scan/stop 可取消
 	// （60 分钟兜底超时 + 手动取消双保险，防慢源卡死无法回收，见 P41）。
+	// v6.6.1：改用 Pipeline.Cancels——scheduler 也共用同一张表（定时扫描也可 stop），
+	// 且按句柄身份删除，修复旧扫描 goroutine 删掉新扫描句柄的竞态。
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
-	s.cancels.Store(p.ID, cancel)
+	h := s.Pipeline.Cancels.Store(p.ID, cancel)
 	go func() {
-		defer s.cancels.Delete(p.ID)
+		defer s.Pipeline.Cancels.Delete(p.ID, h)
 		defer cancel()
 		if _, err := s.Pipeline.Scan(ctx, p); err != nil {
 			engine.LogRequest("SCAN", p.Name, 500)
@@ -174,7 +176,7 @@ func (s *Server) handleStopScan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "该项目没有正在进行的扫描")
 		return
 	}
-	c, ok := s.cancels.Load(id)
+	c, ok := s.Pipeline.Cancels.Load(id)
 	if !ok {
 		// 无在册 ctx（进程重启后状态残留等）：直接释放项目状态，恢复可扫描。
 		if _, err := s.Store.UpdateProjectStatusCAS(id, "running", "idle"); err != nil {
@@ -184,7 +186,7 @@ func (s *Server) handleStopScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "released"})
 		return
 	}
-	c.(context.CancelFunc)()
+	c.Cancel()
 	writeJSON(w, 200, map[string]string{"status": "stopping"})
 }
 

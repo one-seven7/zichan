@@ -4,7 +4,9 @@
 let diffState = { sel: [], host: '' };
 
 async function viewDiff() {
+  const seq = renderSeq; // v6.6.1：慢响应不覆盖新切换的视图
   const projects = await api('/api/projects');
+  if (seq !== renderSeq) return;
   if (!projects.length) {
     app.innerHTML = `<h2>项目对比</h2><div class="empty">还没有项目，先到「项目」页创建并完成一次扫描</div>`;
     return;

@@ -2,7 +2,6 @@ package collect
 
 import (
 	"encoding/json"
-	"time"
 )
 
 // init 注册全部采集器。
@@ -31,16 +30,4 @@ func init() {
 // jsonUnmarshal 简化 json.Unmarshal 调用。
 func jsonUnmarshal(data string, v any) error {
 	return json.Unmarshal([]byte(data), v)
-}
-
-// DefaultOptions 按配置构造默认扫描选项。
-func DefaultOptions(httpTimeout, portTimeout time.Duration, httpConc, portConc, dnsConc int) Options {
-	return Options{
-		HTTPTimeout:     httpTimeout,
-		HTTPConcurrency: httpConc,
-		PortTimeout:     portTimeout,
-		PortConcurrency: portConc,
-		DNSConcurrency:  dnsConc,
-		TopPorts:        TopPorts,
-	}
 }

@@ -19,6 +19,7 @@ import (
 	"zichan/internal/collect"
 	"zichan/internal/export"
 	"zichan/internal/model"
+	"zichan/internal/notify"
 	"zichan/internal/store"
 )
 
@@ -671,11 +672,15 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// v6.5 需求①：对去重后的导入资产做存活验证 —— DNS 解析 + TCP 端口扫描 + HTTP 指纹。
-	// 产物按「一行一 IP:端口」展开入库（Source=import）；整体限时 60s，不阻塞导入响应。
-	var probeAssets []model.Asset
-	var probeDead int
-	{
+	// v6.6.1：存活验证移入后台 goroutine——原实现同步阻塞最长 ~70s（DNS 预算 10s +
+	// 探测预算 60s 跑满才响应），客户端超时断开后 r.Context() 取消会截断探测且统计
+	// 响应丢失，用户拿不到结果容易重复导入。现在立即返回导入统计，探测完成后经
+	// WS 总线通知结果。
+	notify.Publish(notify.KindLog, p.Name, fmt.Sprintf("手工导入 %d 条，后台存活验证中…", len(kept)))
+	go func() {
+		// 后台探测不挂 r.Context()：客户端断开不取消，结果仍完整入库并通知。
+		pctx, pcancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer pcancel()
 		targets := splitProbeTargets(kept)
 		hosts := make([]string, 0, len(targets))
 		for _, t := range targets {
@@ -683,15 +688,15 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 				hosts = append(hosts, t.host)
 			}
 		}
-		pctx, pcancel := context.WithTimeout(r.Context(), 60*time.Second)
-		defer pcancel()
 		alive := collect.ProbeHostsAlive(pctx, hosts, 20, 5*time.Second, 2000)
+		var probeAssets []model.Asset
+		var probeDead int
 		for _, t := range targets {
-			if ctx.Err() != nil || pctx.Err() != nil {
-				break // 请求取消或探测超时：剩余条目按原样入库，不再验证
+			if pctx.Err() != nil {
+				break // 探测超时：剩余条目按原样入库，不再验证
 			}
 			if t.isIP {
-				list, _ := importExpandIP(ctx, p.ID, t.root, []string{t.host})
+				list, _ := importExpandIP(pctx, p.ID, t.root, []string{t.host})
 				probeAssets = append(probeAssets, list...)
 				continue
 			}
@@ -709,7 +714,9 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 				}
 				probeAssets = append(probeAssets, a)
 			}
-			_, portTail, hasPort := importPortTail(kept, t.host)
+			// v6.6.1：importPortTail 修复为按 Port 列匹配（原实现找 host 的 ":port"
+			// 尾巴永远 miss，是死代码——导入行的端口在 Port 列、host 恒为裸 host/IP）。
+			portTail, hasPort := importPortTail(kept, t.host)
 			for _, ip := range ips {
 				if hasPort {
 					emit(t.host, ip, portTail) // 导入条目带明确端口：仅验证该端口
@@ -720,20 +727,21 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-	}
-	// 探测产物入库（失败不影响导入主流程）。
-	_, _ = s.Store.ImportDomains(p.ID, toPtrAssets(probeAssets))
-	// 记一条导入事件，事件流可见（run_id=0 表示非扫描产生）。
-	_ = s.Store.InsertEvent(&model.AssetEvent{
-		ProjectID: p.ID, Type: "first_seen",
-		Detail: fmt.Sprintf("手工导入 %d 条资产（解析 %d / 新增 %d / 跳过 %d / 泛解析过滤 %d / 探测新增 %d / 不存活 %d）",
-			len(entries)+len(probeAssets), parsed, added, skipped, wildcard, len(probeAssets), probeDead),
-	})
+		// 探测产物入库（失败不影响导入主流程）。
+		_, _ = s.Store.ImportDomains(p.ID, toPtrAssets(probeAssets))
+		msg := fmt.Sprintf("导入资产存活验证完成: 新增 %d / 不存活 %d", len(probeAssets), probeDead)
+		_ = s.Store.InsertEvent(&model.AssetEvent{
+			ProjectID: p.ID, Type: "first_seen",
+			Detail: fmt.Sprintf("手工导入 %d 条资产（解析 %d / 新增 %d / 跳过 %d / 泛解析过滤 %d / 探测新增 %d / 不存活 %d）",
+				len(entries)+len(probeAssets), parsed, added, skipped, wildcard, len(probeAssets), probeDead),
+		})
+		notify.Publish(notify.KindLog, p.Name, msg)
+	}()
 	writeJSON(w, 200, map[string]any{
 		"parsed": parsed, "imported": len(entries), "added": added,
 		"duplicate": len(entries) - added, "skipped": skipped, "wildcard": wildcard,
 		"dedup": existingDedup,
-		"probe_new": len(probeAssets), "probe_dead": probeDead,
+		"probe": "background",
 	})
 }
 
@@ -746,24 +754,18 @@ func keysOf(entries []model.Asset) []model.AssetKey {
 	return keys
 }
 
-// importPortTail 从导入条目里找指定 IP 的端口尾巴（「1.2.3.4:8080」形态）。
-// hasPort=true 时 port 为该端口值。
-func importPortTail(entries []model.Asset, ip string) (raw string, port int, hasPort bool) {
+// importPortTail 从导入条目里找指定 host 的显式端口。
+// v6.6.1 修复：原实现找 SplitHostPort(a.Host) 的 ":port" 尾巴永远 miss（导入行的
+// 端口在 Port 列、host 恒为裸 host/IP），整段是死代码——「导入带端口只验证该端口」
+// 从未生效。现按 Port 列匹配。
+func importPortTail(entries []model.Asset, host string) (port int, hasPort bool) {
 	for i := range entries {
 		a := &entries[i]
-		if a.IP != ip || a.Host == "" {
-			continue
-		}
-		host, p, _, n := collect.SplitHostPort(a.Host)
-		if p == "" {
-			continue
-		}
-		// 条目的 host 是 ip:port（IP 部分等于该 IP）才算端口尾巴。
-		if host == ip {
-			return a.Host, n, true
+		if a.Host == host && a.Port > 0 {
+			return a.Port, true
 		}
 	}
-	return "", 0, false
+	return 0, false
 }
 
 // importExpandIP IP 型条目：端口快扫 + HTTP 指纹，产出资产列表。

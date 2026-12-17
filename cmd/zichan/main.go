@@ -19,6 +19,7 @@ import (
 )
 
 func main() {
+	exitCode := 0
 	cfgPath := flag.String("config", "config.yaml", "配置文件路径")
 	flag.Parse()
 
@@ -41,7 +42,7 @@ func main() {
 		fmt.Printf("检测到 %d 个项目处于异常中断的扫描状态，已复位为待扫描\n", n)
 	}
 
-	pipe := &engine.Pipeline{Store: st, DBPath: cfg.Database.Path, DataDir: cfg.Database.Dir(), Cfg: &engine.EngineConfig{
+	pipe := &engine.Pipeline{Store: st, DBPath: cfg.Database.Path, DataDir: cfg.Database.Dir(), Cancels: engine.NewCancelRegistry(), Cfg: &engine.EngineConfig{
 		HTTPTimeout:     time.Duration(cfg.Scan.HTTPTimeoutSec) * time.Second,
 		HTTPConcurrency: cfg.Scan.HTTPConcurrency,
 		PortTimeout:     time.Duration(cfg.Scan.PortTimeoutMs) * time.Millisecond,
@@ -57,30 +58,51 @@ func main() {
 
 	srv := web.NewServer(st, cfg, pipe)
 	srv.StartEventCleanup() // 事件保留期后台清理（event_retention_days 设置）
+	defer srv.StopCleanup() // v6.6.1：优雅退出覆盖事件清理任务
 	httpSrv := &http.Server{
 		Addr:    cfg.Addr(),
 		Handler: srv.Handler(),
+		// v6.6.1：补齐服务器超时（slowloris 慢速连接可长期占用连接与 goroutine）。
+		// 注意不设全局 WriteTimeout——会杀掉 WebSocket 长连接。
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
+	// v6.6.1：ListenAndServe 失败（典型：端口被占用）改走统一关闭路径——原先在
+	// HTTP goroutine 里直接 fatal→os.Exit(1)，跳过全部 defer（DB 不走 Close、
+	// 调度器不 Stop），且错误输出到 stdout 而非 stderr。
+	serveErr := make(chan error, 1)
 	go func() {
 		fmt.Printf("zichan 已启动: http://%s  (数据库: %s)\n", cfg.Addr(), absPath(cfg.Database.Path))
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			fatal("HTTP 服务异常退出: %v", err)
+			fmt.Fprintf(os.Stderr, "HTTP 服务异常退出: %v\n", err)
+			serveErr <- err
 		}
 	}()
 
-	// 优雅退出。
+	// 优雅退出：信号或 HTTP 启动失败。
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
-	<-quit
+	select {
+	case <-quit:
+	case <-serveErr:
+		fmt.Println("启动失败，正在关闭...")
+		exitCode = 1
+	}
 	fmt.Println("正在关闭...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
+	// v6.6.1：defer 链（sched.Stop / st.Close）执行完毕后按退出码退出，
+	// 启动失败（如端口被占）时进程退出码为 1，便于容器/脚本探测。
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }
 
 func fatal(format string, args ...any) {
-	fmt.Printf("致命错误: "+format+"\n", args...)
+	// v6.6.1：致命错误输出到 stderr（容器日志采集按 stderr 归类错误）。
+	fmt.Fprintf(os.Stderr, "致命错误: "+format+"\n", args...)
 	os.Exit(1)
 }
 

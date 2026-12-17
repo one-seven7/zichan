@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strings"
@@ -51,7 +52,11 @@ func (r *ResolveCollector) Collect(ctx context.Context, proj *model.Project, tgt
 			a.CDN = IsCDNIP(ip) || lb || IsCDNCNAME(res.CNAME)
 			a.Source = SrcResolve
 			if res.CNAME != "" {
-				a.Extra = `{"cname":"` + res.CNAME + `"}`
+				// v6.6.1：用 json.Marshal 构造（原手工拼接无转义，恶意/异常权威 DNS
+				// 返回带引号/反斜杠标签的 CNAME 时 extra 会变成非法 JSON）。
+				if b, err := json.Marshal(map[string]string{"cname": res.CNAME}); err == nil {
+					a.Extra = string(b)
+				}
 			}
 			assets = append(assets, a)
 		}

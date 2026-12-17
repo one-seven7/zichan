@@ -55,6 +55,10 @@ type toolStatusItem struct {
 
 // handleToolList GET /api/tools —— 工具目录 + 安装/启用状态 + 下载任务。
 func (s *Server) handleToolList(w http.ResponseWriter, r *http.Request) {
+	if s.Tools == nil {
+		writeErr(w, 500, "工具管理不可用（安装目录创建失败）")
+		return
+	}
 	jobs := s.Tools.Snapshot()
 	items := make([]*toolStatusItem, 0, len(tools.Catalog))
 	for _, spec := range tools.Catalog {
@@ -111,6 +115,10 @@ func (s *Server) handleToolDownload(w http.ResponseWriter, r *http.Request) {
 
 // handleToolStatus GET /api/tools/status —— 全部下载任务状态快照。
 func (s *Server) handleToolStatus(w http.ResponseWriter, r *http.Request) {
+	if s.Tools == nil {
+		writeErr(w, 500, "工具管理不可用（安装目录创建失败）")
+		return
+	}
 	writeJSON(w, 200, s.Tools.Snapshot())
 }
 
@@ -164,7 +172,9 @@ func (s *Server) handleToolEnable(w http.ResponseWriter, r *http.Request) {
 // 设置页「检测」按钮用；列表页的 in_path 来自同口径的缓存探测。
 func (s *Server) handleToolDetect(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	writeJSON(w, 200, tools.DetectTool(name))
+	// v6.6.1：强制绕过进程级缓存重新探测——原实现直接命中缓存（含失败结论），
+	// 用户装好工具后点「检测」永远返回旧的「未找到」，直到重启进程。
+	writeJSON(w, 200, tools.DetectToolForce(name))
 }
 
 // handleVerifyKey POST /api/settings/verify —— 在线验证平台 key。

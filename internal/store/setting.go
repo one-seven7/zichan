@@ -179,6 +179,10 @@ func (s *Store) GetDashboard() (*Dashboard, error) {
 		}
 		d.TopHosts = append(d.TopHosts, hc)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	events, _, err := s.ListEvents("", "", 10, 0)

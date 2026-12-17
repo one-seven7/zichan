@@ -61,7 +61,8 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	firstSeenKeys := []model.AssetKey{}
 	backKeys := []model.AssetKey{}
 	changedKeys := []model.AssetKey{}
-	seen := map[string]bool{}
+	seen := map[string]bool{}          // 本轮出现过的 base 键（host|port|ip|，无 service 段）
+	svcOnBase := map[string]bool{}     // 本轮出现过的 精确服务形态（base+"|"+service），removed 服务退役判定用
 	var events []*model.AssetEvent
 	putEvent := func(t string, a *model.Asset, detail string) {
 		events = append(events, &model.AssetEvent{
@@ -72,9 +73,13 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 		notify.Publish(notify.KindEvent, proj.Name, eventLabel(t)+" "+detail)
 	}
 	for _, a := range all {
-		svcKey := a.Host + "|" + a.IP + "|" + strconv.Itoa(a.Port) + "|" + a.Service
-		nosvcKey := a.Host + "|" + a.IP + "|" + strconv.Itoa(a.Port) + "|"
+		// v6.6.1 修复：键序必须与 store.GetAssetsByKeys 的 map 键一致（host|port|ip|service）。
+		// 此前用 host|ip|port|service 查询，除 ip 恰等于端口串外永远 miss——每轮扫描
+		// 全部存量资产误判 first_seen，back/changed/sensitive 三类事件永不触发。
+		svcKey := assetStoreKey(a.Host, a.IP, a.Port, a.Service)
+		nosvcKey := assetStoreKey(a.Host, a.IP, a.Port, "")
 		seen[nosvcKey] = true
+		svcOnBase[nosvcKey+"|"+a.Service] = true
 		old := oldBySvc[svcKey]
 		if old == nil {
 			old = oldByNoSvc[nosvcKey]
@@ -118,28 +123,61 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	if err := p.Store.MarkAssetsChangeTypeBatch(proj.ID, changedKeys, "changed"); err != nil {
 		return nil, err
 	}
-	// 上一轮有、本轮无 → 批量标记下线。
+	// 上一轮有、本轮无 → 批量标记下线（v6.6.1 重写：服务退役判定）。
 	var removedKeys []model.AssetKey
+	// removed 事件分界（截断配额用）：removed 事件固定产生在其余类型之后。
+	removedEvStart := len(events)
+	emptyRound := len(all) == 0 && len(prev) > 0
 	for _, pa := range prev {
-		nosvcKey := pa.Host + "|" + pa.IP + "|" + strconv.Itoa(pa.Port) + "|"
-		if seen[nosvcKey] {
+		base := assetStoreKey(pa.Host, pa.IP, pa.Port, "")
+		if seen[base] {
+			// 本轮同 base 在场：精确 service 命中的自然保留；旧格式无 service 行
+			// (service='') 由 nosvc 兜底匹配覆盖；其余（该 base 本轮换了服务名）
+			// 按退役处理——修复同端口旧服务行永久残留、计入在线统计。
+			if pa.Service != "" && !svcOnBase[base+"|"+pa.Service] {
+				removedKeys = append(removedKeys, model.AssetKey{Host: pa.Host, IP: pa.IP, Port: pa.Port, Service: pa.Service})
+				res.Removed++
+				putEvent("removed", pa, "资产下线 "+displayKey(pa))
+			}
 			continue
 		}
 		removedKeys = append(removedKeys, model.AssetKey{Host: pa.Host, IP: pa.IP, Port: pa.Port, Service: pa.Service})
 		res.Removed++
 		putEvent("removed", pa, "资产下线 "+displayKey(pa))
 	}
-	if err := p.Store.MarkAssetsRemovedBatch(proj.ID, removedKeys); err != nil {
-		return nil, err
+	// 空轮次保护：源全挂/断网时本轮 all 为空，不代表资产真的全部下线，跳过
+	// removed 对比避免一次网络抖动把全项目标红下线；run 摘要注明（见 FinishRun）。
+	if !emptyRound {
+		if err := p.Store.MarkAssetsRemovedBatch(proj.ID, removedKeys); err != nil {
+			return nil, err
+		}
 	}
 	// 事件落库上限保护（防止刷屏），批量事务写入。
+	// v6.6.1：removed 事件固定排在最后，直接 [:max] 截尾会系统性丢弃全部下线事件，
+	// 改为按比例保留：removed 至多 1/3 配额，其余类型占满剩余配额，余量让渡。
 	if len(events) > maxEventsPerRun {
-		events = events[:maxEventsPerRun]
+		other, rem := events[:removedEvStart], events[removedEvStart:]
+		remQuota := len(rem)
+		if remQuota > maxEventsPerRun/3 {
+			remQuota = maxEventsPerRun / 3
+		}
+		otherQuota := maxEventsPerRun - remQuota
+		if len(other) < otherQuota {
+			remQuota += otherQuota - len(other)
+			otherQuota = len(other)
+		}
+		trimmed := make([]*model.AssetEvent, 0, otherQuota+remQuota)
+		trimmed = append(trimmed, other[:otherQuota]...)
+		trimmed = append(trimmed, rem[:remQuota]...)
+		events = trimmed
 	}
 	if err := p.Store.InsertEventsBatch(events); err != nil {
 		return nil, err
 	}
 	msg := fmt.Sprintf("total=%d added=%d removed=%d changed=%d", res.Total, res.Added, res.Removed, res.Changed)
+	if emptyRound {
+		msg += "（本轮采集为空，疑似源/网络异常，已跳过下线对比）"
+	}
 	if err := p.Store.FinishRun(runID, "done", msg, res.Total, res.Added, res.Removed, res.Changed); err != nil {
 		return nil, err
 	}
@@ -207,6 +245,13 @@ func displayKey(a *model.Asset) string {
 		return host + ":" + strconv.Itoa(a.Port)
 	}
 	return host
+}
+
+// assetStoreKey diff 内存比对用的资产键，键序与 store.GetAssetsByKeys /
+// UpsertAssetsBatch 的 map 键一致：host|port|ip|service。
+// 注意与事件 asset_key（host|ip|port，del.go/run.go 级联删除口径）是两套格式，不可混用。
+func assetStoreKey(host, ip string, port int, service string) string {
+	return host + "|" + strconv.Itoa(port) + "|" + ip + "|" + service
 }
 
 // itoa strconv.Itoa 简写。

@@ -19,6 +19,7 @@ type Scheduler struct {
 	once     sync.Once
 	mu       sync.Mutex
 	running  map[string]bool // 防止同项目重复排队
+	scanWG   sync.WaitGroup  // 在飞定时扫描计数（Stop 限时等待收尾）
 }
 
 // NewScheduler 创建调度器，tick 为轮询间隔。
@@ -40,9 +41,32 @@ func (s *Scheduler) Start() {
 	go s.loop()
 }
 
-// Stop 停止调度器。
+// Stop 停止调度循环，并取消所有在飞的定时扫描（限时等待其收尾）。
+// 采集器/解析均带 ctx 检查，取消后通常数秒内收敛；超时不阻塞退出。
 func (s *Scheduler) Stop() {
-	s.once.Do(func() { close(s.stopCh) })
+	s.once.Do(func() {
+		close(s.stopCh)
+		// 取消在飞扫描：与 web 触发的扫描共用 Pipeline.Cancels 注册表，按项目 ID
+		// 逐个 cancel（进程即将退出，无论来源一并取消是预期行为）。
+		s.mu.Lock()
+		ids := make([]string, 0, len(s.running))
+		for id := range s.running {
+			ids = append(ids, id)
+		}
+		s.mu.Unlock()
+		for _, id := range ids {
+			if h, ok := s.Pipeline.Cancels.Load(id); ok {
+				h.Cancel()
+			}
+		}
+		// 限时等待在飞扫描收尾，超时不阻塞退出（DB 由进程退出兜底）。
+		done := make(chan struct{})
+		go func() { s.scanWG.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+		}
+	})
 }
 
 // loop 调度主循环。
@@ -83,18 +107,24 @@ func (s *Scheduler) tickOnce() {
 		s.running[p.ID] = true
 		s.mu.Unlock()
 		logLine(p.Name, fmt.Sprintf("定时监控触发（间隔 %d 分钟），开始重扫", p.IntervalMin))
-		go func(proj *model.Project) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		// v6.6.1：把取消句柄注册进共享注册表——此前 scheduler 自建 ctx 从不注册，
+		// stop 端点对定时扫描无效，还会盲改项目状态造成双扫描互踩。
+		h := s.Pipeline.Cancels.Store(p.ID, cancel)
+		s.scanWG.Add(1)
+		go func(proj *model.Project, h *CancelHandle) {
+			defer s.scanWG.Done()
 			defer func() {
 				s.mu.Lock()
 				delete(s.running, proj.ID)
 				s.mu.Unlock()
 			}()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer s.Pipeline.Cancels.Delete(proj.ID, h)
 			defer cancel()
 			if _, err := s.Pipeline.Scan(ctx, proj); err != nil {
 				logLine(proj.Name, "定时扫描失败: "+err.Error())
 			}
-		}(p)
+		}(p, h)
 	}
 }
 

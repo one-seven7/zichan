@@ -36,7 +36,7 @@ import (
 )
 
 // Version 当前程序版本（发版时同步修改，或构建时用 ldflags 覆盖）。
-var Version = "v6.6.0"
+var Version = "v6.6.1"
 
 // Repo 更新源 GitHub 仓库（owner/repo）。
 // TODO: 上传 GitHub 后改成真实仓库地址，更新功能才能生效。
@@ -409,6 +409,12 @@ func (m *Manager) fetchAsset(u string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	// v6.6.1：更新包大小上限（原实现整体读进内存且无上限——异常镜像返回无限流
+	// 时 8 分钟预算内可持续追加数百 MB 把进程 OOM；正常包最大 ~20MB，上限给足余量）。
+	const maxPackSize = 256 << 20
+	if resp.ContentLength > maxPackSize {
+		return nil, fmt.Errorf("更新包超过大小上限 %s，已中止", byteCount(maxPackSize))
+	}
 	m.mu.Lock()
 	m.job.Total = resp.ContentLength
 	m.job.Progress = 0
@@ -420,6 +426,9 @@ func (m *Manager) fetchAsset(u string) ([]byte, error) {
 		if n > 0 {
 			atomic.StoreInt64(&lastData, time.Now().UnixNano())
 			buf = append(buf, chunk[:n]...)
+			if int64(len(buf)) > maxPackSize {
+				return nil, fmt.Errorf("更新包超过大小上限 %s，已中止", byteCount(maxPackSize))
+			}
 			pct := ""
 			if m.job.Total > 0 {
 				pct = fmt.Sprintf(" %.0f%%", float64(len(buf))/float64(m.job.Total)*100)
@@ -500,6 +509,7 @@ func (m *Manager) install(data []byte) error {
 	}
 	if err := os.Rename(newPath, m.exePath); err != nil {
 		_ = os.Rename(oldPath, m.exePath) // 回滚
+		_ = os.Remove(newPath)            // v6.6.1：清理半途的 .new 残留
 		return fmt.Errorf("新程序就位失败: %w", err)
 	}
 	if runtime.GOOS != "windows" {

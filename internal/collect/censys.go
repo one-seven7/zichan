@@ -68,7 +68,9 @@ func (c *CensysCollector) Collect(ctx context.Context, proj *model.Project, tgt 
 	if tgt.IsIP {
 		query = fmt.Sprintf(`ip: "%s"`, tgt.Root)
 	}
-	assets, err := c.search(ctx, query, 250)
+	// per_page 上限 100（v6.6.1：原 250 疑似超 Censys v2 /hosts/search 上限导致整源
+	// 恒 400 失败；按 API 文档上限取 100，宁少勿败）。
+	assets, err := c.search(ctx, query, 100)
 	if err != nil {
 		opt.Logf("[censys] %s 查询失败: %v", tgt.Root, err)
 		return nil, err

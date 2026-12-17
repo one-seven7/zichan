@@ -109,7 +109,11 @@ func checkFofa(ctx context.Context, vals map[string]string) (bool, string, error
 		ErrMsg string `json:"errmsg"`
 		Size   int    `json:"size"`
 	}
-	_ = json.Unmarshal(body, &fr)
+	// v6.6.1：必须检查解析错误——网关/旁路认证返回 200+HTML 时零值恰好命中成功
+	// 条件（fr.Error=false + code==200），会把填错的 key 误报「验证通过」。
+	if err := json.Unmarshal(body, &fr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if fr.Error {
 		// 配额/积分不足也说明认证已通过，key 本身有效。
 		if strings.Contains(fr.ErrMsg, "PVP") || strings.Contains(fr.ErrMsg, "配额") ||
@@ -145,7 +149,9 @@ func checkHunter(ctx context.Context, vals map[string]string) (bool, string, err
 			Total int `json:"total"`
 		} `json:"data"`
 	}
-	_ = json.Unmarshal(body, &hr)
+	if err := json.Unmarshal(body, &hr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，key 无效或无权限", code), nil
 	}
@@ -181,7 +187,9 @@ func checkQuake(ctx context.Context, vals map[string]string) (bool, string, erro
 		Message string `json:"message"`
 		Data    []any  `json:"data"`
 	}
-	_ = json.Unmarshal(respBody, &qr)
+	if err := json.Unmarshal(respBody, &qr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，token 无效", code), nil
 	}
@@ -215,7 +223,9 @@ func checkZoomEye(ctx context.Context, vals map[string]string) (bool, string, er
 		Available int    `json:"available"`
 		Total     int    `json:"total"`
 	}
-	_ = json.Unmarshal(body, &zr)
+	if err := json.Unmarshal(body, &zr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，key 无效（%s）", code, zr.Message), nil
 	}
@@ -252,7 +262,9 @@ func checkCensys(ctx context.Context, vals map[string]string) (bool, string, err
 			Total int `json:"total"`
 		} `json:"result"`
 	}
-	_ = json.Unmarshal(respBody, &cr)
+	if err := json.Unmarshal(respBody, &cr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，API ID / Secret 无效", code), nil
 	}
@@ -279,7 +291,9 @@ func checkShodan(ctx context.Context, vals map[string]string) (bool, string, err
 		QueryCredits int    `json:"query_credits"`
 		Error        string `json:"error"`
 	}
-	_ = json.Unmarshal(body, &ir)
+	if err := json.Unmarshal(body, &ir); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 401 || code == 403 || ir.Error != "" {
 		return false, "key 无效: " + orDefault(ir.Error, fmt.Sprintf("HTTP %d", code)), nil
 	}
@@ -311,6 +325,11 @@ func checkCertspotter(ctx context.Context, vals map[string]string) (bool, string
 		return true, "token 有效（当前触发速率限制，稍后自动恢复）", nil
 	}
 	if code == 200 {
+		// v6.6.1：加 JSON 形态校验——网关 200+HTML 会误报「验证通过」。
+		var arr []any
+		if json.Unmarshal(body, &arr) != nil {
+			return false, "响应不是合法 JSON（网关/网络异常）", nil
+		}
 		return true, "验证通过", nil
 	}
 	return false, fmt.Sprintf("HTTP %d: %s", code, truncStr2(string(body), 120)), nil
@@ -333,7 +352,9 @@ func checkChinaz(ctx context.Context, vals map[string]string) (bool, string, err
 		Status       string `json:"Status"`
 		ErrorMessage string `json:"ErrorMessage"`
 	}
-	_ = json.Unmarshal(body, &cr)
+	if err := json.Unmarshal(body, &cr); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if cr.StateCode == 0 {
 		return true, "验证通过", nil
 	}
@@ -361,7 +382,9 @@ func checkIntelX(ctx context.Context, vals map[string]string) (bool, string, err
 			CallsRemaining int `json:"calls_remaining"`
 		} `json:"balance"`
 	}
-	_ = json.Unmarshal(body, &br)
+	if err := json.Unmarshal(body, &br); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，key 无效", code), nil
 	}
@@ -387,7 +410,9 @@ func checkURLScan(ctx context.Context, vals map[string]string) (bool, string, er
 	var ur struct {
 		Username string `json:"username"`
 	}
-	_ = json.Unmarshal(body, &ur)
+	if err := json.Unmarshal(body, &ur); err != nil {
+		return false, "响应不是合法 JSON（网关/网络异常）", nil
+	}
 	if code == 200 && ur.Username != "" {
 		return true, "验证通过（账户 " + ur.Username + "）", nil
 	}

@@ -110,10 +110,10 @@ func ProbeHTTPEndpoint(ctx context.Context, host, ip string, port int, timeout t
 	if displayHost == "" {
 		displayHost = ip
 	}
-	portSuffix := ""
-	if !(port == 80 || port == 443) {
-		portSuffix = ":" + strconv.Itoa(port)
-	}
+	// v6.6.1 修复：80/443 也必须显式带端口——原先 port==443 时第一尝试 http://host
+	// （实际打到 80）、port==80 时第二尝试 https://host（实际打到 443），返回资产
+	// 的 Port 固定为传入端口但响应来自另一端口，标题/scheme 会记错（跨端口错配）。
+	portSuffix := ":" + strconv.Itoa(port)
 	type schemeTry struct {
 		scheme string
 		url    string
