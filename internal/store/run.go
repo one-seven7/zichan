@@ -333,6 +333,7 @@ func (s *Store) CountEvents(projectID string) (int, error) {
 }
 
 // parseLegacyAssetKey 旧版事件 asset_key 解析（host|ip|port）。
+// 新代码统一用 EventAssetKey 构造键（见下），本函数仅用于兼容历史数据的查询拆分。
 func parseLegacyAssetKey(key string) (host, ip string, port int) {
 	parts := strings.SplitN(key, "|", 3)
 	if len(parts) >= 1 {
@@ -345,6 +346,14 @@ func parseLegacyAssetKey(key string) (host, ip string, port int) {
 		port, _ = strconv.Atoi(parts[2])
 	}
 	return
+}
+
+// EventAssetKey 变动事件 asset_key 的统一构造（host|ip|port 三段，与旧版格式一致）。
+// v6.13.3：事件键此前散落三处手拼（engine/diff.go、store/del.go、store/run.go 的
+// 解析对偶），键序约定（host 在前）只靠注释维系，收敛到单一函数防再漂移。
+// 注意与资产库主键（host|port|ip|service，见 engine.assetStoreKey）是两套格式，不可混用。
+func EventAssetKey(host, ip string, port int) string {
+	return host + "|" + ip + "|" + strconv.Itoa(port)
 }
 
 // containsStr 切片包含判断（字符串）。

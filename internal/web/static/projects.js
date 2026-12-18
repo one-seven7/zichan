@@ -18,7 +18,7 @@ function exportMenu(id, name) {
   </div>`;
 }
 
-/* exportAllWordDialog 全部项目合并导出 Word 整备报告确认弹窗（v6.13.1；v6.13.2 起封面不含人员/单位，无输入项）。 */
+/* exportAllWordDialog 全部项目合并导出 Word 整备报告确认弹窗（无输入项，一键下载；报告含目录页、封面人员/单位留空待填）。 */
 function exportAllWordDialog() {
   $('#modal').innerHTML = `
   <div class="modal-mask" onclick="if(event.target===this)closeModal()">

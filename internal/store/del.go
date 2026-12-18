@@ -111,7 +111,7 @@ func (s *Store) RecordManualDelete(projectID, projectName, host, reason string) 
 		ProjectID: projectID,
 		RunID:     0, // 非扫描产生，无 run
 		Type:      "manual",
-		AssetKey:  host + "||0",
+		AssetKey:  EventAssetKey(host, ipSample, 0),
 		Host:      host,
 		IP:        ipSample,
 		Detail:    detail,

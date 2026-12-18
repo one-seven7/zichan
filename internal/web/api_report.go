@@ -1,6 +1,6 @@
 package web
 
-// api_report.go — Word 整备报告导出入口（v6.13.0；v6.13.2 起封面不含人员 / 单位信息）：
+// api_report.go — Word 整备报告导出入口（v6.13.0 起提供；v6.13.3 正文含目录页，封面为人员 / 单位留空待填）：
 // GET /api/export/word —— 全部项目汇总一份 docx（模板《公共网络资产整理》结构）；时间固定取当天。
 
 import (

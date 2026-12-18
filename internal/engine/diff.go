@@ -9,6 +9,7 @@ import (
 
 	"zichan/internal/model"
 	"zichan/internal/notify"
+	"zichan/internal/store"
 )
 
 // diffResult 入库与对比结果。
@@ -67,11 +68,9 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	var events []*model.AssetEvent
 	putEvent := func(t string, a *model.Asset, detail string) {
 		events = append(events, &model.AssetEvent{
-			ProjectID: proj.ID, RunID: runID, Type: t, AssetKey: a.Host + "|" + a.IP + "|" + strconv.Itoa(a.Port),
+			ProjectID: proj.ID, RunID: runID, Type: t, AssetKey: store.EventAssetKey(a.Host, a.IP, a.Port),
 			Host: a.Host, IP: a.IP, Port: a.Port, Detail: detail,
 		})
-		// 实时推送资产变动事件到 WebSocket。
-		notify.Publish(notify.KindEvent, proj.Name, eventLabel(t)+" "+detail)
 	}
 	for _, a := range all {
 		// v6.6.1 修复：键序必须与 store.GetAssetsByKeys 的 map 键一致（host|port|ip|service）。
@@ -117,7 +116,7 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 		// hash 变化 → 记 content_changed 事件（不计入 changed 统计；30 天内同资产
 		// 去重，动态页面首轮误报后不再刷屏）。
 		if !changed && !reactivated && old.BodyHash != "" && a.BodyHash != "" && old.BodyHash != a.BodyHash {
-			akey := a.Host + "|" + a.IP + "|" + itoa(a.Port)
+			akey := store.EventAssetKey(a.Host, a.IP, a.Port)
 			if !p.Store.HasRecentEvent(proj.ID, "content_changed", akey, 30) {
 				putEvent("content_changed", a, "页面内容变化 "+displayKey(a)+"（结构指纹未变，响应体 hash 已变更，如非预期请核查页面）")
 			}
@@ -187,6 +186,12 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	}
 	if err := p.Store.InsertEventsBatch(events); err != nil {
 		return nil, err
+	}
+	// v6.13.3：WS/Webhook 实时推送移到事件落库之后——原实现 putEvent 生成即推送，
+	// 超过 maxEventsPerRun 被截断丢弃的事件也会推送到实时通道，通知口径与事件页 /
+	// 仪表盘统计不一致；现在只推送实际落库的事件。
+	for _, ev := range events {
+		notify.Publish(notify.KindEvent, proj.Name, eventLabel(ev.Type)+" "+ev.Detail)
 	}
 	msg := fmt.Sprintf("total=%d added=%d removed=%d changed=%d", res.Total, res.Added, res.Removed, res.Changed)
 	if emptyRound {

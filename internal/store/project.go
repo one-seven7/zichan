@@ -114,6 +114,30 @@ func (s *Store) ListProjects() ([]*model.Project, error) {
 	return out, rows.Err()
 }
 
+// ListDueProjects 到期项目的粗筛（调度器 tick 用，v6.13.3）：
+// interval_min>0（间隔至少 1 分钟）且非 running 且「从未扫描或上次扫描早于 cutoff」。
+// cutoff 由调用方取 now-1min（最小间隔），保证所有到期项目必然入选，无漏判；
+// 精确的到期判断（按各项目 interval_min）仍由调度器 due() 复核。
+// 原实现每分钟全表 ListProjects 后逐个过滤，项目多时是常驻的无效扫描。
+func (s *Store) ListDueProjects(cutoff time.Time) ([]*model.Project, error) {
+	rows, err := s.db.Query(`SELECT `+projectCols+` FROM projects
+		WHERE interval_min > 0 AND status <> 'running' AND (last_scan_at IS NULL OR last_scan_at <= ?)
+		ORDER BY created_at DESC`, fmtTime(cutoff))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.Project
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // DeleteProject 删除项目及其关联数据（资产/事件/运行记录）。
 // v6.6.1：四条 DELETE 包进单事务，中途失败整体回滚，不再留半删除状态。
 func (s *Store) DeleteProject(id string) error {

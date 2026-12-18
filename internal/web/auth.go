@@ -219,14 +219,16 @@ func (a *authManager) checkToken(tok string) bool {
 	return hmac.Equal([]byte(a.sign(ts)), []byte(parts[1]))
 }
 
-// cookie 签发当前时刻的会话 Cookie。
-func (a *authManager) cookie() *http.Cookie {
+// cookie 签发当前时刻的会话 Cookie。v6.13.3：HTTPS 访问（r.TLS != nil）时
+// 加 Secure 标记，会话令牌不再随明文 HTTP 请求外泄；HTTP 本地部署不受影响。
+func (a *authManager) cookie(r *http.Request) *http.Cookie {
 	return &http.Cookie{
 		Name:     sessionCookie,
 		Value:    a.token(time.Now().Unix()),
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
+		Secure:   r != nil && r.TLS != nil,
 		MaxAge:   int(sessionTTL.Seconds()),
 	}
 }
@@ -320,7 +322,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// 登录成功：首次密码已完成使命，清除网页透出键（幂等）。
 	s.Auth.clearPendingPassword()
-	http.SetCookie(w, s.Auth.cookie())
+	http.SetCookie(w, s.Auth.cookie(r))
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -354,9 +356,11 @@ func (s *Server) handleFirstPassword(w http.ResponseWriter, r *http.Request) {
 
 // handleLogout POST /api/auth/logout —— 清除会话 Cookie（服务端令牌按时间自然过期）。
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	// 清除会话 Cookie（服务端令牌按时间自然过期）。Secure 与签发口径一致（HTTPS 会话）。
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: r.TLS != nil,
 	})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
@@ -388,6 +392,6 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	http.SetCookie(w, s.Auth.cookie())
+	http.SetCookie(w, s.Auth.cookie(r))
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
