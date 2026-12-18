@@ -295,6 +295,9 @@ type domainRow struct {
 	Last     time.Time
 	Removed  *time.Time
 	Change   string // 最近变动类型（标色用）
+	// v6.13.0 Word 报告风险列派生用（组内取首个非空值）：
+	Leaks    string // 敏感信息泄露发现（JSON）
+	Exposure string // 高危暴露面命中（JSON）
 }
 
 // aggregateDomains 将资产列表按域名聚合：同一域名的全部 IP / 端口 / 服务合并为一行。
@@ -331,6 +334,13 @@ func aggregateDomains(assets []*model.Asset) []domainRow {
 		}
 		if g.Server == "" {
 			g.Server = a.Server
+		}
+		// v6.13.0 Word 报告风险列派生：组内取首个非空的敏感信息 / 暴露面。
+		if g.Leaks == "" {
+			g.Leaks = a.Leaks
+		}
+		if g.Exposure == "" {
+			g.Exposure = a.Exposure
 		}
 		if g.Status == 0 {
 			g.Status = a.StatusCode
@@ -425,18 +435,23 @@ func cell(col, row int) string {
 	return c
 }
 
-// FileName 生成导出文件名，domainsOnly 时追加「仅域名」后缀。
-func FileName(proj *model.Project, domainsOnly bool) string {
-	safe := strings.Map(func(r rune) rune {
+// sanitizeFileName 文件名消毒：Windows / Linux 非法字符与空格替换为下划线
+// （v6.13.0 从 FileName 拆出，Word 报告文件名复用）。
+func sanitizeFileName(name string) string {
+	return strings.Map(func(r rune) rune {
 		switch r {
 		case '/', '\\', ':', '*', '?', '"', '<', '>', '|', ' ':
 			return '_'
 		}
 		return r
-	}, proj.Name)
+	}, name)
+}
+
+// FileName 生成导出文件名，domainsOnly 时追加「仅域名」后缀。
+func FileName(proj *model.Project, domainsOnly bool) string {
 	suffix := ""
 	if domainsOnly {
 		suffix = "_仅域名"
 	}
-	return fmt.Sprintf("%s%s_%s.xlsx", safe, suffix, time.Now().Format("20060102_150405"))
+	return sanitizeFileName(proj.Name) + suffix + "_" + time.Now().Format("20060102_150405") + ".xlsx"
 }

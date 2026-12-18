@@ -1,14 +1,32 @@
 /* zichan 前端：项目列表与表单（依赖 app.js 工具函数） */
 
-/* exportMenu 导出方式选择（明细 / 仅域名） */
+/* exportMenu 导出方式选择（明细 / 仅域名 / Word 报告）。 */
 function exportMenu(id, name) {
   $('#modal').innerHTML = `
   <div class="modal-mask" onclick="if(event.target===this)closeModal()">
-    <div class="modal" style="width:420px">
-      <h3>导出 Excel - ${esc(name)}</h3>
+    <div class="modal" style="width:460px">
+      <h3>导出 - ${esc(name)}</h3>
       <div class="field">
-        <button class="btn" style="width:100%;margin-bottom:10px" onclick="window.open('/api/projects/${id}/export','_blank');closeModal()">完整明细（一行一条 域名+IP+端口，含变动标色）</button>
-        <button class="btn" style="width:100%" onclick="window.open('/api/projects/${id}/export?type=domains','_blank');closeModal()">仅域名（一行一个域名，多 IP / 多端口合并）</button>
+        <button class="btn" style="width:100%;margin-bottom:10px" onclick="window.open('/api/projects/${id}/export','_blank');closeModal()">完整明细（Excel 一行一条 域名+IP+端口，含变动标色）</button>
+        <button class="btn" style="width:100%;margin-bottom:10px" onclick="window.open('/api/projects/${id}/export?type=domains','_blank');closeModal()">仅域名（Excel 一行一个域名，多 IP / 多端口合并）</button>
+      </div>
+      <div class="field" style="border-top:1px solid var(--border,#2a2f3a);padding-top:10px">
+        <button class="btn" style="width:100%;margin-top:8px" onclick="window.open('/api/projects/${id}/export?format=word','_blank');closeModal()">导出 Word 整备报告（模板《公共网络资产梳理》）</button>
+      </div>
+      <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button></div>
+    </div>
+  </div>`;
+}
+
+/* exportAllWordDialog 全部项目合并导出 Word 整备报告确认弹窗（v6.13.1；v6.13.2 起封面不含人员/单位，无输入项）。 */
+function exportAllWordDialog() {
+  $('#modal').innerHTML = `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:460px">
+      <h3>导出全部项目 · Word 整备报告</h3>
+      <div class="field">
+        <p class="muted" style="margin:4px 0 10px">全部项目合并为一份 docx：封面 + 工具整理 + 每项目一章（章内按根域名分节，每表一页）。</p>
+        <button class="btn primary" style="width:100%;margin-top:8px" onclick="window.open('/api/export/word','_blank');closeModal()">导出</button>
       </div>
       <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button></div>
     </div>
@@ -19,7 +37,9 @@ async function viewProjects() {
   const list = await api('/api/projects');
   app.innerHTML = `
   <div class="toolbar"><h2 style="margin:0">项目</h2><span class="muted">${list.length} 个</span>
-    <span style="flex:1"></span><button class="btn primary" onclick="showProjectForm()">+ 新建项目</button></div>
+    <span style="flex:1"></span>
+    <button class="btn" data-act="export-all-word">导出全部 Word</button>
+    <button class="btn primary" onclick="showProjectForm()">+ 新建项目</button></div>
   ${list.length ? `<div class="panel" style="padding:0"><table>
     <tr><th>项目</th><th>目标</th><th>间隔</th><th>状态</th><th>最近扫描</th><th style="width:340px">操作</th></tr>
     ${list.map((p) => `<tr>

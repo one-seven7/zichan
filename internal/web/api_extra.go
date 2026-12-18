@@ -182,6 +182,18 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 		return
 	}
+	// v6.13.0：?format=word —— 按模板《公共网络资产整理》导出 Word 整备报告（v6.13.2 起封面不含人员 / 单位信息）。
+	if r.URL.Query().Get("format") == "word" {
+		data, err := export.FromProjectWord(s.Store, p)
+		if err != nil {
+			writeErr(w, 500, "生成 Word 报告失败: "+err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.DocFileName(p)))
+		_, _ = w.Write(data)
+		return
+	}
 	domainsOnly := r.URL.Query().Get("type") == "domains"
 	var f *excelize.File
 	if domainsOnly {

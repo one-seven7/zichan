@@ -120,6 +120,7 @@ const actions = {
   'tag-edit': (el) => showTagEdit(el.dataset.id, el.dataset.tags || '', el.dataset.note || ''),
   'del-confirm': (el) => showDeleteConfirm(el.dataset.argHost),
   'export-menu': (el) => exportMenu(el.dataset.id, el.dataset.argName),
+  'export-all-word': () => exportAllWordDialog(),
   'delete-project': (el) => deleteProject(el.dataset.id, el.dataset.argName),
   'icon-filter': (el) => { if (typeof detail !== 'undefined' && detail.id) { detail.iconHash = el.dataset.argName; detail.page = 1; closeModal(); reloadDetail(detail.id); toast('已按图标 hash 过滤资产列表'); } },
 };

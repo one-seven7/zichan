@@ -29,6 +29,8 @@ zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创�
 - **v6.9.0 并行扫描与情报源**：**并行目标扫描**（`scan_target_concurrency` 默认 3，多目标/CIDR 项目整轮耗时≈÷该值，单目标采集 panic 不拖垮整轮）、TLS **SAN 反哺子域**（证书里出现的同根域当场解析入库，来源 certsan）、jsfind/旁站资产**探测闭环**（TopPorts 快扫 + Web 口指纹，不再"有名无实"）、CIDR 目标 **Root 归属网段**（Excel 单 sheet）、**子域变异字典**（对项目历史子域首段做 dev/uat/api/v2 等组合变异进 dnsbrute）、**到期告警事件**（TLS 证书/域名 WHOIS 临期 <30 天记事件，30 天去重）、新增 **SecurityTrails 被动 DNS** 与 **GitHub 代码搜索**两个情报源（需配置 key）、**JSON 导出**（`export?format=json`，给 nuclei/爬虫等工具消费）、**一键扫描全部项目**（仪表盘按钮，走并发闸门排队）、资产搜索 LIKE 通配符转义、UDP 123/161 服务名补全
 - **v6.10.0 内容监控与情报深化**：**页面篡改监控**（HTTP 资产响应体 hash 入库，结构指纹未变而内容变化即记「内容变化」事件，30 天去重——配 Webhook 即网页防篡改告警）、**VirusTotal 免费源**（免费 500 次/天，历史子域）、**同根域目标自动归并**（同时输入 a.com 与 sub.a.com 不再重复扫描）、**Swagger/OpenAPI 路径提取**（暴露面命中时解析文档，资产存 API 路径清单）、**SecurityTrails 历史解析 IP**（发现换过站的资产）、**同图标资产聚类**（域名详情弹窗 hash 可点击过滤列表）、**递归子域深度可配**（1/2 层）、**Webhook 噪音过滤**（关键词排除）、GitHub 源限流自动降级；**VirusTotal 免费历史子域源**（补充上一条）+ **同根域目标自动归并**（a.com 与 sub.a.com 同时录入时吸收子域）+ 修复 **mergeAsset 丢弃增强字段** 的隐性 bug（Tech/敏感信息/暴露面等自 v6/v6.7 起在端口扫描行先到时被静默丢失）
 - **v6.12.0 配额保护与运维**：免费情报源**配额缓存**（VirusTotal/SecurityTrails 每项目 24h 只查一次，定时重扫不再烧配额）、**多测绘源 IP 旁站反查**（fofa/hunter/shodan 有 key 即自动反查存活 IP 的全部旁站）、**数据库每日自动备份**（VACUUM INTO，保留最近 7 份 zichan.db.bak-*）、**API Token**（设置页配置后用请求头 X-API-Token 程序化调用全部接口，curl/CI 集成）、**事件流导出**（JSON/Excel，沿用当前筛选）、仪表盘 30s 自动刷新
+- **v6.13.0 / v6.13.1 Word 整备报告导出**：按模板《公共网络资产整理》一键导出 **docx**——封面（名称/时间）+ 工具整理章节 + 清单表；**全部项目合并导出**（`GET /api/export/word`）与**单项目导出**（`export?format=word`）双入口；**时间自动取导出当天**（2026.1.2 格式）；危害/建议列由扫描数据自动派生（敏感信息 > 高危暴露面 > 已下线 > 登录入口 > 无响应）；纯 Go 手写 OOXML 零依赖，Word/WPS 直接打开；v6.13.1 版式逐节点对齐模板（封面独立一页、每项目一章、每根域名一节一表独占页、模板列宽全边框、表内序号每表重新编号）+ 项目列表页 **「导出全部 Word」** 按钮
+- **v6.13.2 隐私合规（Word 报告移除人员/单位）**：Word 整备报告**封面不再包含任何人员姓名 / 单位信息**——封面仅保留「名称 / 时间」字段，删除封面落款行；导出弹窗不再出现人员 / 单位输入框，「导出全部 Word」改为一键直接下载；设置页 `report_author` / `report_org` 配置项与 `?author=&org=` 参数一并移除（旧配置键自动忽略）。历史版本（v6.13.0/v6.13.1）的 release 资产内嵌过示例姓名，请更新到本版本
 - **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
 
 ## 快速开始
@@ -176,7 +178,8 @@ log:
 | GET | `/api/projects/{id}/assets/roots` | 项目全部归属目标（目标筛选下拉数据源，含未归属标记） |
 | POST | `/api/projects/{id}/assets/import` | 批量导入手工资产（body `{"raw":"域名/IP/URL 混排文本"}`） |
 | GET | `/api/projects/{id}/events` | 事件列表，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
-| GET | `/api/projects/{id}/export` | 导出 Excel（`?type=domains` 仅域名视图） |
+| GET | `/api/projects/{id}/export` | 导出 Excel（`?type=domains` 仅域名视图；`?format=json` JSON；`?format=word` 按模板导出 Word 整备报告，封面不含人员/单位信息） |
+| GET | `/api/export/word` | 全部项目合并导出 Word 整备报告（同一模板，每项目一章、章内按根域名分节，每表一页；封面不含人员/单位信息） |
 | GET | `/api/events` | 全局事件流，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
 | GET | `/api/ws` | WebSocket 实时进度推送 |
 | GET / PUT | `/api/settings` | 平台凭据读写 |
