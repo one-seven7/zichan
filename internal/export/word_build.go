@@ -1,8 +1,10 @@
 package export
 
-// word_build.go — Word 报告内容构建层（v6.13.1）：
+// word_build.go — Word 报告内容构建层：
 // 聚合口径复用 Excel 导出（groupByRoot + aggregateDomains），风险列派生与
-// 文档组装（封面 → 工具整理 → 按项目/根域名分节）在此；OOXML 基础层见 word.go。
+// 文档组装（封面 → 目录 → 工具整理 → 按项目/根域名分节）在此；OOXML 基础层见 word.go。
+// v6.13.3：封面恢复人员/单位字段（留空待填，不接入任何个人信息参数）、
+// 目录页 + 标题大纲级别 + 单倍行距修复。
 
 import (
 	"strconv"
@@ -119,16 +121,20 @@ func wordGroupsForProject(st *store.Store, p *model.Project) ([]rootGroup, error
 	return groupByRoot(assets), nil
 }
 
-// wordCoverParagraphs 封面元素：标题 + 字段表（仅名称/时间，v6.13.2 起不含人员 / 单位信息）。
+// wordCoverParagraphs 封面元素：标题 + 字段表。名称/时间自动填写；人员/单位
+// 留空由使用者打印或编辑时补写（v6.13.3 恢复字段、值恒为空，隐私口径不变——
+// 程序不写入任何真实姓名 / 单位信息）。
 func wordCoverParagraphs() []any {
 	return []any{
 		paraTitle(wordDocTitle),
-		wordPara("center", ""), // 标题下空行
+		wordPara("center"), // 标题下空行
 		coverTable([][2]string{
 			{"名称", wordDocTitle},
 			{"时间", time.Now().Format("2006.1.2")},
+			{"人员", ""},
+			{"单位", ""},
 		}),
-		wordPara("center", ""),
+		wordPara("center"),
 	}
 }
 
@@ -146,10 +152,13 @@ func wordToolSection() []any {
 	return out
 }
 
-// buildWordDoc 生成 docx：封面 → 工具整理 → 每项目一章、章内每根域名一表 → 分节分页。
+// buildWordDoc 生成 docx：封面 → 目录页 → 工具整理 → 每项目一章、章内每根域名一表 → 分节分页。
 func buildWordDoc(st *store.Store, projects []*model.Project) ([]byte, error) {
 	body := wordCoverParagraphs()
 	body = append(body, sectPrPageBreak()) // 封面独立一页
+	// v6.13.3 目录页：TOC 域取 1-2 级大纲（章 paraH2=一级、根域名小节 paraH3=二级），
+	// 打开文档时 Word/WPS 按 settings.xml updateFields 自动重算生成条目。
+	body = append(body, paraTOCTitle(), paraTOCField(), sectPrPageBreak()) // 目录独立一页
 	body = append(body, wordToolSection()...)
 
 	sec := 1
@@ -163,7 +172,7 @@ func buildWordDoc(st *store.Store, projects []*model.Project) ([]byte, error) {
 		for _, g := range groups {
 			body = append(body, paraH3(g.root))
 			body = append(body, mkTable(docHeaders, wordRowsForRoot(g)))
-			body = append(body, wordPara("", ""), sectPrPageBreak()) // 每表独占一页
+			body = append(body, wordPara(""), sectPrPageBreak()) // 每表独占一页
 		}
 	}
 	if len(projects) == 0 {
@@ -174,7 +183,7 @@ func buildWordDoc(st *store.Store, projects []*model.Project) ([]byte, error) {
 }
 
 // FromAllProjectsWord 全部项目导出为一份 Word 整备报告（docx 字节流）。
-// 时间固定取导出当天（模板时间格式 2006.1.2）；封面不含人员 / 单位信息（v6.13.2）。
+// 时间固定取导出当天（模板时间格式 2006.1.2）；封面人员 / 单位留空待填（v6.13.3）。
 func FromAllProjectsWord(st *store.Store) ([]byte, error) {
 	projects, err := st.ListProjects()
 	if err != nil {

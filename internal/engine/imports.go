@@ -50,13 +50,14 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 	logLine(proj.Name, fmt.Sprintf("[导入探测] 开始验证导入资产 %d 条（DNS 解析 + 端口扫描）", len(imported)))
 
 	var entries []*importEntry
+	entryByHost := make(map[string]*importEntry, len(imported)) // host → 归类条目（原 findEntry 线性扫描改 map，O(n²)→O(n)）
 	for _, a := range imported {
 		host := collect.SanitizeHost(a.Host)
 		if host == "" {
 			continue
 		}
 		_, _, isIP, _ := collect.SplitHostPort(host)
-		if e := findEntry(entries, host); e != nil {
+		if e := entryByHost[host]; e != nil {
 			// 同 host 的端口行：把端口并入继承列表（去重）。
 			if a.Port > 0 && !containsInt(e.inherited, a.Port) {
 				e.inherited = append(e.inherited, a.Port)
@@ -67,6 +68,7 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 		if a.Port > 0 {
 			e.inherited = append(e.inherited, a.Port)
 		}
+		entryByHost[host] = e
 		entries = append(entries, e)
 	}
 
@@ -193,16 +195,6 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
-}
-
-// findEntry 按探测主机名查找已归类的导入条目（聚合同 host 多行）。
-func findEntry(entries []*importEntry, host string) *importEntry {
-	for _, e := range entries {
-		if e.host == host {
-			return e
-		}
-	}
-	return nil
 }
 
 // containsInt 判断列表是否包含指定端口。

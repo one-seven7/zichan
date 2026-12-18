@@ -1,8 +1,11 @@
 package export
 
-// word.go — Word（docx）报告 OOXML 基础层（v6.13.1 对齐模板《公网资产整理.docx》）。
+// word.go — Word（docx）报告 OOXML 基础层（对齐模板《公网资产整理.docx》）。
 // 版式常量、动态 XML 元素构件、表格/分节构件与 zip 打包；报告内容组装见 word_build.go。
-// 不依赖任何第三方库：纯 Go 手写 word/document.xml，zip 三件套即 docx，Word/WPS 直接打开。
+// 不依赖任何第三方库：纯 Go 手写 word/document.xml，zip 即 docx，Word/WPS 直接打开。
+// v6.13.3：单倍行距修复（lineRule=auto 的 240=单倍语义此前被当 twips 按字号缩放）、
+// 标题大纲级别（导航窗格/目录域可识别）、目录页（TOC 域 + settings.xml updateFields）、
+// settings 部件打包（zip 四件套）。
 
 import (
 	"archive/zip"
@@ -51,6 +54,14 @@ func xmlElemName(s string) string {
 // wT <w:t> 文本运行内容（xml:space=preserve 保留首尾空格；转义由 encoding/xml 完成）。
 type wT struct {
 	XMLName xml.Name `xml:"w:t"`
+	Space   string   `xml:"xml:space,attr,omitempty"`
+	Text    string   `xml:",chardata"`
+}
+
+// wInstrText <w:instrText> 域指令文本（mk 的字符串兜底只会包成 w:t，
+// TOC 等域指令必须用 instrText 承载，单独构造）。
+type wInstrText struct {
+	XMLName xml.Name `xml:"w:instrText"`
 	Space   string   `xml:"xml:space,attr,omitempty"`
 	Text    string   `xml:",chardata"`
 }
@@ -124,19 +135,16 @@ func wordRun(text string, bold bool, szHalf string) *wEl {
 	return mk("w:r", nil, rpr, text)
 }
 
-// wordPara 段落：可选对齐（center 等）与行距（随字号缩放保证观感）。
-func wordPara(jc string, szHalf string, children ...any) *wEl {
+// wordPara 段落：可选对齐（center 等），统一单倍行距。
+// v6.13.3 修复：原实现按字号缩放行距（line=字号半点值*30），而 lineRule="auto"
+// 的语义是 240=单倍行距的倍数——12pt 正文算出 720（三倍行距）、封面标题 1560
+// （6.5 倍），工具整理逐行列表上下间隔过大。改为固定单倍行距，标题观感由字号保证。
+func wordPara(jc string, children ...any) *wEl {
 	ppr := mk("w:pPr", nil)
 	if jc != "" {
 		ppr.Children = append(ppr.Children, mk("w:jc", mkAttrs("w:val", jc)))
 	}
-	spacing := "312"
-	if szHalf != "" {
-		if n, err := strconv.Atoi(szHalf); err == nil && n > 0 {
-			spacing = strconv.Itoa(n * 30)
-		}
-	}
-	ppr.Children = append(ppr.Children, mk("w:spacing", mkAttrs("w:line", spacing, "w:lineRule", "auto")))
+	ppr.Children = append(ppr.Children, mk("w:spacing", mkAttrs("w:line", "240", "w:lineRule", "auto")))
 	kids := make([]any, 0, len(children)+1)
 	kids = append(kids, ppr)
 	kids = append(kids, children...)
@@ -145,22 +153,55 @@ func wordPara(jc string, szHalf string, children ...any) *wEl {
 
 // paraTitle 封面大标题：居中 26pt 宋体。
 func paraTitle(text string) *wEl {
-	return wordPara("center", wordSzTitle, wordRun(text, false, wordSzTitle))
+	return wordPara("center", wordRun(text, false, wordSzTitle))
 }
 
-// paraH2 章标题「N.项目名」（模板 P[2]，默认对齐常规字重）。
+// wordParaHeading 带大纲级别的标题段落（outlineLvl：0=一级 / 1=二级）。
+// Word 导航窗格与目录域（TOC）按大纲级别识别章节——此前面板「暂无目录」
+// 即因章/节标题只是普通段落、无任何大纲信息。
+func wordParaHeading(text string, outline int) *wEl {
+	p := wordPara("", wordRun(text, false, ""))
+	ppr := p.Children[0].(*wEl)
+	// outlineLvl 在 pPr 子元素序中位于 jc 之后，追加在尾部即符合 schema 顺序。
+	ppr.Children = append(ppr.Children, mk("w:outlineLvl", mkAttrs("w:val", strconv.Itoa(outline))))
+	return p
+}
+
+// paraH2 章标题「N.项目名」（模板 P[2]，默认对齐常规字重；一级大纲）。
 func paraH2(text string) *wEl {
-	return wordPara("", "", wordRun(text, false, ""))
+	return wordParaHeading(text, 0)
 }
 
-// paraH3 根域名小节标题（模板 P[3]）。
+// paraH3 根域名小节标题（模板 P[3]；二级大纲）。
 func paraH3(text string) *wEl {
-	return wordPara("", "", wordRun(text, false, ""))
+	return wordParaHeading(text, 1)
 }
 
 // paraBody12 正文 12pt 段落（工具整理章节逐行）。
 func paraBody12(text string) *wEl {
-	return wordPara("", wordSzBody, wordRun(text, false, wordSzBody))
+	return wordPara("", wordRun(text, false, wordSzBody))
+}
+
+// paraTOCTitle 目录页标题「目  录」（居中加粗）。
+func paraTOCTitle() *wEl {
+	return wordPara("center", wordRun("目  录", true, wordSzBody))
+}
+
+// paraTOCField 目录域段落：TOC 取 1-2 级大纲（章 paraH2 / 小节 paraH3），
+// w:dirty 提示该域需重算；条目实际生成依赖 settings.xml 的 updateFields——
+// Word/WPS 打开文档时自动更新域（也可全选后按 F9），无需手动排版目录。
+func paraTOCField() *wEl {
+	rpr := mk("w:rPr", nil,
+		mk("w:rFonts", mkAttrs("w:ascii", wordFont, "w:eastAsia", wordFont)),
+		mk("w:sz", mkAttrs("w:val", wordSzBody)))
+	return mk("w:p", nil,
+		mk("w:pPr", nil, mk("w:spacing", mkAttrs("w:line", "240", "w:lineRule", "auto"))),
+		mk("w:r", nil, rpr, mk("w:fldChar", mkAttrs("w:fldCharType", "begin", "w:dirty", "true"))),
+		mk("w:r", nil, rpr, &wInstrText{Space: "preserve", Text: ` TOC \o "1-2" \h \z \u `}),
+		mk("w:r", nil, rpr, mk("w:fldChar", mkAttrs("w:fldCharType", "separate"))),
+		mk("w:r", nil, rpr, "（在 Word/WPS 中打开本文档并允许更新域，即可自动生成目录；也可全选后按 F9 刷新）"),
+		mk("w:r", nil, rpr, mk("w:fldChar", mkAttrs("w:fldCharType", "end"))),
+	)
 }
 
 // wordBorders 单线全边框（模板表格带全边框）。
@@ -280,13 +321,14 @@ func wordDocumentXML(body []any) string {
 	return b.String()
 }
 
-// wordContentTypes [Content_Types].xml（声明 document.xml 的部件类型）。
+// wordContentTypes [Content_Types].xml（声明 document.xml 与 settings.xml 的部件类型）。
 func wordContentTypes() string {
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
 		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
 		`<Default Extension="xml" ContentType="application/xml"/>` +
 		`<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
+		`<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>` +
 		`</Types>`
 }
 
@@ -298,14 +340,35 @@ func wordRels() string {
 		`</Relationships>`
 }
 
-// packDocx zip 三件套打包为 docx 字节流。
+// wordDocumentRels document.xml 的部件关系：rId1 → settings.xml（目录域自动
+// 更新用）。settings 关系挂在 document.xml 名下（word/_rels/），与根关系分属
+// 两个命名空间、ID 互不冲突。
+func wordDocumentRels() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>` +
+		`</Relationships>`
+}
+
+// wordSettingsXML settings.xml：updateFields=true —— Word 打开文档时自动重算
+// 全部域（TOC 目录条目随之生成），免手动 F9。
+func wordSettingsXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:updateFields w:val="true"/>` +
+		`</w:settings>`
+}
+
+// packDocx zip 打包为 docx 字节流（v6.13.3 起含 settings.xml 及其关系件）。
 func packDocx(doc string) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, part := range []struct{ name, data string }{
 		{"[Content_Types].xml", wordContentTypes()},
 		{"_rels/.rels", wordRels()},
+		{"word/_rels/document.xml.rels", wordDocumentRels()},
 		{"word/document.xml", doc},
+		{"word/settings.xml", wordSettingsXML()},
 	} {
 		fe, err := zw.Create(part.name)
 		if err != nil {

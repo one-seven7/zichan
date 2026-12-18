@@ -99,7 +99,11 @@ func SHA1Hex(b []byte) string {
 
 // probeSharedClient 探测链路共享 client（v6.10.0：jsfind/旁站/导入循环调用
 // 不再每次重建连接池；单次探测超时由调用方 ctx deadline 控制）。
+// v6.13.3：补 30s 整体 Timeout 兜底——正常路径 ProbeHTTPEndpoint 自带 ctx 超时
+// （默认 6s），但未来新增调用方若传无截止时间的 ctx，ResponseHeaderTimeout 只
+// 覆盖响应头阶段，慢速响应体仍可能长期挂起；client.Timeout 无论如何都会切断。
 var probeSharedClient = &http.Client{
+	Timeout: 30 * time.Second,
 	Transport: &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true}, // 资产测绘场景忽略证书校验
 		ResponseHeaderTimeout: 10 * time.Second,

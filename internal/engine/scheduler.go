@@ -84,8 +84,11 @@ func (s *Scheduler) loop() {
 }
 
 // tickOnce 检查所有到期项目并触发扫描。
+// v6.13.3：改用 ListDueProjects 粗筛（interval>0 / 非 running / 上轮扫描早于 now-1min），
+// 全量项目不再每分钟从库里过一遍；候选仍经 due() 按各自 interval_min 精确复核。
 func (s *Scheduler) tickOnce() {
-	projects, err := s.Store.ListProjects()
+	// interval_min>0 意味着最小间隔 1 分钟，故 now-1min 之前的上轮扫描才可能到期。
+	projects, err := s.Store.ListDueProjects(time.Now().Add(-time.Minute))
 	if err != nil {
 		return
 	}
