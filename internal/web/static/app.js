@@ -122,6 +122,7 @@ const actions = {
   'export-menu': (el) => exportMenu(el.dataset.id, el.dataset.argName),
   'export-all-word': () => exportAllWordDialog(),
   'delete-project': (el) => deleteProject(el.dataset.id, el.dataset.argName),
+  'export-all': () => showExportAllPanel(),
   'icon-filter': (el) => { if (typeof detail !== 'undefined' && detail.id) { detail.iconHash = el.dataset.argName; detail.page = 1; closeModal(); reloadDetail(detail.id); toast('已按图标 hash 过滤资产列表'); } },
 };
 document.addEventListener('click', (e) => {
@@ -138,6 +139,51 @@ async function scanAll() {
     const r = await api('/api/scan-all', { method: 'POST', body: '{}' });
     toast(`已触发 ${r.started} 个项目的扫描（按并发上限排队执行）`);
   } catch (e) { toast(e.message, true); }
+}
+
+/* ---------- 封面信息模板（v6.15） ----------
+   人员/单位/部门 在导出面板填写，保存到 settings（report_person/unit/dept），
+   下次导出自动带出；Word 报告封面直接使用。 */
+function coverInputs() {
+  return {
+    person: ($('#cv-person') || {}).value || '',
+    unit: ($('#cv-unit') || {}).value || '',
+    dept: ($('#cv-dept') || {}).value || '',
+  };
+}
+async function saveCoverTemplate() {
+  try {
+    await api('/api/report/cover', { method: 'PUT', body: JSON.stringify(coverInputs()) });
+  } catch (e) { toast('封面保存失败: ' + e.message, true); }
+}
+
+/* showExportAllPanel 全部项目导出面板：封面信息填写 + Excel 台账 / Word 报告。 */
+async function showExportAllPanel() {
+  let cover = { person: '', unit: '', dept: '' };
+  try { cover = await api('/api/report/cover') || cover; } catch {}
+  $('#modal').innerHTML = `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:460px">
+      <h3>导出全部项目</h3>
+      <div class="field"><label>封面信息（保存为模板，下次导出自动带出；仅 Word 报告使用）</label>
+        <input id="cv-person" placeholder="人员" value="${esc(cover.person || '')}" style="margin-bottom:6px">
+        <input id="cv-unit" placeholder="单位" value="${esc(cover.unit || '')}" style="margin-bottom:6px">
+        <input id="cv-dept" placeholder="部门" value="${esc(cover.dept || '')}"></div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">全部项目合并为一份文件：Excel 各 sheet 带项目列；Word 按 6.N 项目分节。打开 Word 后允许更新域即可生成目录。</div>
+      <div class="field" style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn primary" onclick="coverExportAll('excel')">Excel 台账（全部）</button>
+        <button class="btn" onclick="coverExportAll('word')">Word 报告（全部）</button>
+      </div>
+      <div class="actions"><button type="button" class="btn" onclick="closeModal()">关闭</button></div>
+    </div>
+  </div>`;
+}
+// v6.15：await 保存完成后再打开下载（消除竞态）；Word 链接携带封面参数。
+async function coverExportAll(kind) {
+  await saveCoverTemplate();
+  const c = coverInputs();
+  const p = new URLSearchParams({ person: c.person, unit: c.unit, dept: c.dept });
+  window.open('/api/export/' + (kind === 'excel' ? 'excel' : 'word?' + p.toString()), '_blank');
 }
 
 /* ---------- 仪表盘 ---------- */

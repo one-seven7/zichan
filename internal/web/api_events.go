@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/xuri/excelize/v2"
 
 	"zichan/internal/export"
 	"zichan/internal/model"
@@ -92,9 +91,10 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"total": total, "items": events})
 }
 
-// handleExport GET /api/projects/{id}/export —— Excel 下载。
+// handleExport GET /api/projects/{id}/export —— Excel 下载（v6.14 起默认为
+// 资产台账 v2 模板：总览/明细/域名聚合/高危发现/证书到期/事件）。
 // type=domains 时导出「仅域名」视图（一行一个域名，多 IP / 多端口合并）；
-// 默认导出完整明细。
+// ?format=json 导出 JSON；?format=word 导出 Word 测绘报告 v2。
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	p, err := s.Store.GetProject(pathID(r))
 	if writeStoreErr(w, err) {
@@ -112,33 +112,76 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 		return
 	}
-	// v6.13.0：?format=word —— 按模板《公共网络资产整理》导出 Word 整备报告
-	// （封面人员 / 单位留空待填，v6.13.3）。
+	// v6.14：?format=word —— 资产测绘报告 Word v2（用户确认样式）。
+	// v6.15：链接可携带 person/unit/dept 查询参数（导出面板填写值）覆盖已存
+	// 封面模板——下载文件与面板输入强一致，不依赖前端 PUT 的完成时序。
 	if r.URL.Query().Get("format") == "word" {
-		data, err := export.FromProjectWord(s.Store, p)
+		in, err := export.LoadReportInput(s.Store, p)
+		if err != nil {
+			writeErr(w, 500, "读取资产失败: "+err.Error())
+			return
+		}
+		if v := r.URL.Query().Get("person"); v != "" {
+			in.Person = v
+		}
+		if v := r.URL.Query().Get("unit"); v != "" {
+			in.Unit = v
+		}
+		if v := r.URL.Query().Get("dept"); v != "" {
+			in.Dept = v
+		}
+		data, err := export.FromReportWord([]export.ReportInput{in})
 		if err != nil {
 			writeErr(w, 500, "生成 Word 报告失败: "+err.Error())
 			return
 		}
 		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.DocFileName(p)))
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.ReportWordFileName([]export.ReportInput{in})))
 		_, _ = w.Write(data)
 		return
 	}
+	// v6.14：默认 Excel 改为资产台账 v2（六 sheet 精排版）；
+	// type=domains 保留「仅域名」轻量视图。
 	domainsOnly := r.URL.Query().Get("type") == "domains"
-	var f *excelize.File
 	if domainsOnly {
-		f, err = export.FromProjectDomains(s.Store, p)
-	} else {
-		f, err = export.FromProject(s.Store, p)
+		// v6.15：仅域名导出同样接入封面模板（人员/单位/部门）——
+		// 先取已存模板，链接参数（导出面板填写值）优先覆盖。
+		person, _ := s.Store.GetSetting(settingReportPerson)
+		unit, _ := s.Store.GetSetting(settingReportUnit)
+		dept, _ := s.Store.GetSetting(settingReportDept)
+		if v := r.URL.Query().Get("person"); v != "" {
+			person = v
+		}
+		if v := r.URL.Query().Get("unit"); v != "" {
+			unit = v
+		}
+		if v := r.URL.Query().Get("dept"); v != "" {
+			dept = v
+		}
+		f, err := export.FromProjectDomains(s.Store, p, person, unit, dept)
+		if err != nil {
+			writeErr(w, 500, "生成 Excel 失败: "+err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.FileName(p, true)))
+		if err := f.Write(w); err != nil {
+			writeErr(w, 500, "写出 Excel 失败: "+err.Error())
+		}
+		return
 	}
+	in, err := export.LoadReportInput(s.Store, p)
+	if err != nil {
+		writeErr(w, 500, "读取资产失败: "+err.Error())
+		return
+	}
+	f, err := export.FromReportExcel([]export.ReportInput{in})
 	if err != nil {
 		writeErr(w, 500, "生成 Excel 失败: "+err.Error())
 		return
 	}
-	name := export.FileName(p, domainsOnly)
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.FileName(p, false)))
 	if err := f.Write(w); err != nil {
 		writeErr(w, 500, "写出 Excel 失败: "+err.Error())
 	}

@@ -156,25 +156,42 @@ func paraTitle(text string) *wEl {
 	return wordPara("center", wordRun(text, false, wordSzTitle))
 }
 
-// wordParaHeading 带大纲级别的标题段落（outlineLvl：0=一级 / 1=二级）。
-// Word 导航窗格与目录域（TOC）按大纲级别识别章节——此前面板「暂无目录」
-// 即因章/节标题只是普通段落、无任何大纲信息。
-func wordParaHeading(text string, outline int) *wEl {
-	p := wordPara("", wordRun(text, false, ""))
-	ppr := p.Children[0].(*wEl)
-	// outlineLvl 在 pPr 子元素序中位于 jc 之后，追加在尾部即符合 schema 顺序。
-	ppr.Children = append(ppr.Children, mk("w:outlineLvl", mkAttrs("w:val", strconv.Itoa(outline))))
-	return p
+// paraWithStyle 命名样式标题段落（v6.14）：标题字号由 styles.xml 的样式定义承载
+//（styleId 2=22pt 加粗章标题 / 3=黑体 16pt 加粗节标题 / 4=16pt 加粗子节标题），
+// 段落内联 spacing line=240 与用户模板一致；不内联 outlineLvl（样式已含，目录域照常识别）。
+func paraWithStyle(style, text string) *wEl {
+	ppr := mk("w:pPr", nil,
+		mk("w:pStyle", mkAttrs("w:val", style)),
+		mk("w:bidi", mkAttrs("w:val", "0")),
+		mk("w:spacing", mkAttrs("w:line", "240", "w:lineRule", "auto")))
+	return mk("w:p", nil, ppr, wordRun(text, false, ""))
 }
 
-// paraH2 章标题「N.项目名」（模板 P[2]，默认对齐常规字重；一级大纲）。
+// paraH2 章标题（模板样式 2：22pt 加粗）。
 func paraH2(text string) *wEl {
-	return wordParaHeading(text, 0)
+	return paraWithStyle("2", text)
 }
 
-// paraH3 根域名小节标题（模板 P[3]；二级大纲）。
+// paraH3 节标题（模板样式 3：黑体 16pt 加粗）。
 func paraH3(text string) *wEl {
-	return wordParaHeading(text, 1)
+	return paraWithStyle("3", text)
+}
+
+// paraH4 子节标题（模板样式 4，v6.14 新增：6.N.M 根域名清单小节用）。
+func paraH4(text string) *wEl {
+	return paraWithStyle("4", text)
+}
+
+// paraH2PB 章标题 + 前置分页符（v6.14 对齐用户模板：章从新页开始，
+// 分页符作为段内 run 前置——与用户文档的 <w:br w:type="page"/> 形态一致）。
+func paraH2PB(text string) *wEl {
+	ppr := mk("w:pPr", nil,
+		mk("w:pStyle", mkAttrs("w:val", "2")),
+		mk("w:bidi", mkAttrs("w:val", "0")),
+		mk("w:spacing", mkAttrs("w:line", "240", "w:lineRule", "auto")))
+	return mk("w:p", nil, ppr,
+		mk("w:r", nil, mk("w:br", mkAttrs("w:type", "page"))),
+		wordRun(text, false, ""))
 }
 
 // paraBody12 正文 12pt 段落（工具整理章节逐行）。
@@ -281,7 +298,16 @@ func coverTable(rows [][2]string) *wEl {
 // coverCell 封面单元格（标签列 / 内容列）。
 func coverCell(text string, width int) *wEl {
 	tcPr := mk("w:tcPr", nil, mk("w:tcW", mkAttrs("w:w", strconv.Itoa(width), "w:type", "dxa")))
-	return mk("w:tc", nil, tcPr, mk("w:p", nil, wordRun(text, false, "")))
+	// v6.14：封面字段表按用户模板用 16pt（sz=32）——此前继承默认 10.5pt，字号不一致。
+	return mk("w:tc", nil, tcPr, wordPara("center", wordRun(text, false, "32")))
+}
+
+// coverCellSpan 封面单格通栏单元格（标签行，值留空待填；v6.14 按用户模板）。
+func coverCellSpan(text string, width int) *wEl {
+	tcPr := mk("w:tcPr", nil,
+		mk("w:tcW", mkAttrs("w:w", strconv.Itoa(width), "w:type", "dxa")),
+		mk("w:gridSpan", mkAttrs("w:val", "2")))
+	return mk("w:tc", nil, tcPr, wordPara("center", wordRun(text, false, "32")))
 }
 
 // sectPrPageBreak 分节符段落：nextPage 分节 + 模板页面尺寸边距。
@@ -290,6 +316,17 @@ func sectPrPageBreak() *wEl {
 	pPr := mk("w:pPr", nil, mk("w:sectPr", nil,
 		mk("w:pgSz", mkAttrs("w:w", wordPgMarW, "w:h", wordPgMarH)),
 		mk("w:pgMar", mkAttrs("w:top", wordMarTB, "w:bottom", wordMarTB, "w:left", wordMarLR, "w:right", wordMarLR))))
+	return mk("w:p", nil, pPr)
+}
+
+// sectPrCover 封面分节符（v6.14）：在封面分节的 sectPr 上加 vAlign=center——
+// 整节内容在页面**垂直居中**（用户模板首页表格「上下的居中」由此实现）。
+// 仅封面分节使用；正文分节（目录/章节）不带 vAlign。
+func sectPrCover() *wEl {
+	pPr := mk("w:pPr", nil, mk("w:sectPr", nil,
+		mk("w:pgSz", mkAttrs("w:w", wordPgMarW, "w:h", wordPgMarH)),
+		mk("w:pgMar", mkAttrs("w:top", wordMarTB, "w:bottom", wordMarTB, "w:left", wordMarLR, "w:right", wordMarLR)),
+		mk("w:vAlign", mkAttrs("w:val", "center"))))
 	return mk("w:p", nil, pPr)
 }
 
@@ -328,7 +365,8 @@ func wordContentTypes() string {
 		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
 		`<Default Extension="xml" ContentType="application/xml"/>` +
 		`<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
-		`<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>` +
+		`<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+		<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>` +
 		`</Types>`
 }
 
@@ -346,10 +384,18 @@ func wordRels() string {
 func wordDocumentRels() string {
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>` +
+		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+		<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
 		`</Relationships>`
 }
 
+// wordStylesXML 样式表（v6.14 与用户模板《资产测绘报告》对齐）：
+// Normal 10.5pt 宋体；heading1 22pt 加粗（章）；heading2 黑体 16pt 加粗（节）；
+// heading3 16pt 加粗（子节）；toc 1/2 目录条目缩进。样式承载标题字号——
+// 此前缺 styles.xml 导致标题回退 Word 内置默认（用户反馈「标题大小没改」的根源）。
+func wordStylesXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="1"><w:name w:val="Normal"/><w:qFormat/><w:uiPriority w:val="0"/><w:pPr><w:widowControl w:val="0"/><w:jc w:val="both"/></w:pPr><w:rPr><w:sz w:val="21"/><w:szCs w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 1"/><w:basedOn w:val="1"/><w:next w:val="1"/><w:qFormat/><w:uiPriority w:val="0"/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="340" w:beforeAutospacing="0" w:after="330" w:afterAutospacing="0" w:line="576" w:lineRule="auto"/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:kern w:val="44"/><w:sz w:val="44"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="3"><w:name w:val="heading 2"/><w:basedOn w:val="1"/><w:next w:val="1"/><w:qFormat/><w:uiPriority w:val="0"/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="260" w:beforeAutospacing="0" w:after="260" w:afterAutospacing="0" w:line="413" w:lineRule="auto"/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="黑体"/><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="4"><w:name w:val="heading 3"/><w:basedOn w:val="1"/><w:next w:val="1"/><w:qFormat/><w:uiPriority w:val="0"/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="260" w:beforeAutospacing="0" w:after="260" w:afterAutospacing="0" w:line="413" w:lineRule="auto"/><w:outlineLvl w:val="2"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="5"><w:name w:val="toc 1"/><w:basedOn w:val="1"/><w:next w:val="1"/><w:uiPriority w:val="0"/></w:style><w:style w:type="paragraph" w:styleId="6"><w:name w:val="toc 2"/><w:basedOn w:val="1"/><w:next w:val="1"/><w:uiPriority w:val="0"/><w:pPr><w:ind w:left="420" w:leftChars="200"/></w:pPr></w:style></w:styles>`
+}
 // wordSettingsXML settings.xml：updateFields=true —— Word 打开文档时自动重算
 // 全部域（TOC 目录条目随之生成），免手动 F9。
 func wordSettingsXML() string {
@@ -369,6 +415,7 @@ func packDocx(doc string) ([]byte, error) {
 		{"word/_rels/document.xml.rels", wordDocumentRels()},
 		{"word/document.xml", doc},
 		{"word/settings.xml", wordSettingsXML()},
+		{"word/styles.xml", wordStylesXML()},
 	} {
 		fe, err := zw.Create(part.name)
 		if err != nil {

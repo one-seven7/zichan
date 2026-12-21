@@ -1,22 +1,12 @@
 package export
 
-// word_build.go — Word 报告内容构建层：
-// 聚合口径复用 Excel 导出（groupByRoot + aggregateDomains），风险列派生与
-// 文档组装（封面 → 目录 → 工具整理 → 按项目/根域名分节）在此；OOXML 基础层见 word.go。
-// v6.13.3：封面恢复人员/单位字段（留空待填，不接入任何个人信息参数）、
-// 目录页 + 标题大纲级别 + 单倍行距修复。
+// word_build.go — Word 报告共用部件（风险派生 / 工具章节 / 状态短文案）。
+// v6.14：旧《公共网络资产整理》构建器已由 report_word.go 的 v2 报告替代。
 
 import (
 	"strconv"
 	"strings"
-	"time"
-
-	"zichan/internal/model"
-	"zichan/internal/store"
 )
-
-// wordDocTitle 报告标题（模板封面标题 /「名称」字段共用文案）。
-const wordDocTitle = "公共网络资产梳理"
 
 // domainStatusTitle 聚合行「状态/title」列：HTTP 标题优先，其次状态码，两者皆无给占位符。
 func domainStatusTitle(r domainRow) string {
@@ -95,50 +85,7 @@ func httpStatusText(code int) string {
 	return ""
 }
 
-// assetDocRow 单条聚合资产 → 模板五列（表内序号从 1 连续编号，模板口径）。
-func assetDocRow(num int, r domainRow) []string {
-	statusTitle := domainStatusTitle(r)
-	danger, advice := wordRiskAdvice(r, statusTitle)
-	return []string{strconv.Itoa(num), r.Host, statusTitle, danger, advice}
-}
-
-// wordRowsForRoot 单个根域名组 → 清单行（aggregateDomains 在线优先 + Host 字母序）。
-func wordRowsForRoot(g rootGroup) [][]string {
-	rows := aggregateDomains(g.assets)
-	out := make([][]string, 0, len(rows))
-	for i, r := range rows {
-		out = append(out, assetDocRow(i+1, r))
-	}
-	return out
-}
-
-// wordGroupsForProject 项目全量资产 → 按根域名分组（保持 groupByRoot 排序）。
-func wordGroupsForProject(st *store.Store, p *model.Project) ([]rootGroup, error) {
-	assets, _, err := st.ListAssets(p.ID, "", "", "", false, 1000000, 0)
-	if err != nil {
-		return nil, err
-	}
-	return groupByRoot(assets), nil
-}
-
-// wordCoverParagraphs 封面元素：标题 + 字段表。名称/时间自动填写；人员/单位
-// 留空由使用者打印或编辑时补写（v6.13.3 恢复字段、值恒为空，隐私口径不变——
-// 程序不写入任何真实姓名 / 单位信息）。
-func wordCoverParagraphs() []any {
-	return []any{
-		paraTitle(wordDocTitle),
-		wordPara("center"), // 标题下空行
-		coverTable([][2]string{
-			{"名称", wordDocTitle},
-			{"时间", time.Now().Format("2006.1.2")},
-			{"人员", ""},
-			{"单位", ""},
-		}),
-		wordPara("center"),
-	}
-}
-
-// wordToolSection 工具整理章节（模板固定文案）。
+// wordToolSection 工具整理章节（模板固定文案；逐行无 spacing 对齐用户模板）。
 func wordToolSection() []any {
 	out := []any{paraH2("1.工具整理"), paraBody12("使用工具:")}
 	for _, t := range []string{"subfinder", "Layer子域名挖掘机", "web finder", "httpx"} {
@@ -151,59 +98,3 @@ func wordToolSection() []any {
 	}
 	return out
 }
-
-// buildWordDoc 生成 docx：封面 → 目录页 → 工具整理 → 每项目一章、章内每根域名一表 → 分节分页。
-func buildWordDoc(st *store.Store, projects []*model.Project) ([]byte, error) {
-	body := wordCoverParagraphs()
-	body = append(body, sectPrPageBreak()) // 封面独立一页
-	// v6.13.3 目录页：TOC 域取 1-2 级大纲（章 paraH2=一级、根域名小节 paraH3=二级），
-	// 打开文档时 Word/WPS 按 settings.xml updateFields 自动重算生成条目。
-	body = append(body, paraTOCTitle(), paraTOCField(), sectPrPageBreak()) // 目录独立一页
-	body = append(body, wordToolSection()...)
-
-	sec := 1
-	for _, p := range projects {
-		groups, err := wordGroupsForProject(st, p)
-		if err != nil {
-			return nil, err
-		}
-		sec++
-		body = append(body, paraH2(strconv.Itoa(sec)+"."+p.Name+"域名"))
-		for _, g := range groups {
-			body = append(body, paraH3(g.root))
-			body = append(body, mkTable(docHeaders, wordRowsForRoot(g)))
-			body = append(body, wordPara(""), sectPrPageBreak()) // 每表独占一页
-		}
-	}
-	if len(projects) == 0 {
-		body = append(body, paraBody12("（暂无项目）"))
-	}
-	body = append(body, sectPrBody())
-	return packDocx(wordDocumentXML(body))
-}
-
-// FromAllProjectsWord 全部项目导出为一份 Word 整备报告（docx 字节流）。
-// 时间固定取导出当天（模板时间格式 2006.1.2）；封面人员 / 单位留空待填（v6.13.3）。
-func FromAllProjectsWord(st *store.Store) ([]byte, error) {
-	projects, err := st.ListProjects()
-	if err != nil {
-		return nil, err
-	}
-	return buildWordDoc(st, projects)
-}
-
-// FromProjectWord 单个项目导出为同一模板结构的 Word 整备报告。
-func FromProjectWord(st *store.Store, proj *model.Project) ([]byte, error) {
-	return buildWordDoc(st, []*model.Project{proj})
-}
-
-// DocFileName 单项目 Word 报告文件名。
-func DocFileName(proj *model.Project) string {
-	return sanitizeFileName(proj.Name) + "_资产梳理报告_" + time.Now().Format("20060102_150405") + ".docx"
-}
-
-// AllDocFileName 全部项目 Word 报告文件名。
-func AllDocFileName() string {
-	return "公共网络资产梳理_" + time.Now().Format("20060102_150405") + ".docx"
-}
-

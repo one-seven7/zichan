@@ -86,6 +86,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/diff", s.handleMultiDiff)
 	mux.HandleFunc("GET /api/projects/{id}/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/projects/{id}/export", s.handleExport)
+	mux.HandleFunc("GET /api/report/cover", s.handleReportCoverGet)
+	mux.HandleFunc("PUT /api/report/cover", s.handleReportCoverSave)
+	mux.HandleFunc("GET /api/export/excel", s.handleExportAllExcel) // v6.14 全部项目资产台账 Excel
 	mux.HandleFunc("GET /api/export/word", s.handleExportAllWord) // v6.13.0 全部项目 Word 整备报告
 	mux.HandleFunc("GET /api/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/events/export", s.handleEventsExport)

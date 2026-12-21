@@ -20,123 +20,10 @@ var headers = []string{"序号", "域名/Host", "IP", "端口", "服务", "协�
 // domainHeaders 域名汇总表头（一行一个域名，多 IP / 多端口合并）。
 var domainHeaders = []string{"序号", "域名", "IP", "端口", "服务", "标题", "Server", "状态码", "CDN/负载均衡", "来源", "首次发现", "最后在线", "状态"}
 
-// FromProject 将项目全部资产导出为 Excel 工作簿。
-// 第一个 sheet 为「汇总」，其后每个输入根域名一个 sheet（明细行，按变动标色）；
-// 汇总后追加「域名汇总」sheet：同一域名的多 IP / 多端口合并为一行。
-func FromProject(st *store.Store, proj *model.Project) (*excelize.File, error) {
-	assets, _, err := st.ListAssets(proj.ID, "", "", "", false, 1000000, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := excelize.NewFile()
-	// ---- 汇总 sheet ----
-	const summarySheet = "汇总"
-	f.SetSheetName("Sheet1", summarySheet)
-	titleCell, _ := excelize.CoordinatesToCellName(1, 1)
-	f.SetCellValue(summarySheet, titleCell, "资产收集汇总 - "+proj.Name)
-	f.SetCellStr(summarySheet, "A2", "备注")
-	f.SetCellStr(summarySheet, "B2", proj.Remark)
-	f.SetCellStr(summarySheet, "A3", "目标输入")
-	f.SetCellStr(summarySheet, "B3", proj.TargetsRaw)
-	f.SetCellStr(summarySheet, "A4", "导出时间")
-	f.SetCellStr(summarySheet, "B4", time.Now().Format("2006-01-02 15:04:05"))
-	row := 5
-	f.SetCellStr(summarySheet, cell(1, row), "根域名/目标")
-	f.SetCellStr(summarySheet, cell(2, row), "资产数")
-	f.SetCellStr(summarySheet, cell(3, row), "在线")
-	f.SetCellStr(summarySheet, cell(4, row), "已下线")
-	f.SetCellStr(summarySheet, cell(5, row), "Sheet 名")
-	groups := groupByRoot(assets)
-	active, removed := 0, 0
-	for _, a := range assets {
-		if a.RemovedAt != nil {
-			removed++
-		} else {
-			active++
-		}
-	}
-	row++
-	f.SetCellStr(summarySheet, cell(1, row), "合计")
-	f.SetCellValue(summarySheet, cell(2, row), len(assets))
-	f.SetCellValue(summarySheet, cell(3, row), active)
-	f.SetCellValue(summarySheet, cell(4, row), removed)
-	f.SetCellStr(summarySheet, cell(5, row), "-")
-	for _, g := range groups {
-		row++
-		ga, gr := 0, 0
-		for _, a := range g.assets {
-			if a.RemovedAt != nil {
-				gr++
-			} else {
-				ga++
-			}
-		}
-		f.SetCellStr(summarySheet, cell(1, row), g.root)
-		f.SetCellValue(summarySheet, cell(2, row), len(g.assets))
-		f.SetCellValue(summarySheet, cell(3, row), ga)
-		f.SetCellValue(summarySheet, cell(4, row), gr)
-		f.SetCellStr(summarySheet, cell(5, row), g.sheet)
-	}
-	// ---- 域名汇总 sheet：一行一个域名，多 IP / 多端口合并 ----
-	writeDomainSheet(f, "域名汇总", aggregateDomains(assets))
-	// ---- 每个根域名一个 sheet（明细，v6.7.0 改 StreamWriter 流式写入：
-	// 十万级资产行不再全量构建 XML DOM，内存占用降一个量级） ----
-	redStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "F85149"}})
-	greenStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "3FB950"}})
-	for _, g := range groups {
-		f.NewSheet(g.sheet)
-		sw, err := f.NewStreamWriter(g.sheet)
-		if err != nil {
-			continue
-		}
-		headCells := make([]any, len(headers))
-		for i, h := range headers {
-			headCells[i] = h
-		}
-		_ = sw.SetRow("A1", headCells)
-		for i, a := range g.assets {
-			rowNum := i + 2
-			cells := assetCells(rowNum-1, a)
-			opts := excelize.RowOpts{}
-			switch changeColor(a.LastChangeType) {
-			case "F85149":
-				opts.StyleID = redStyle
-			case "3FB950":
-				opts.StyleID = greenStyle
-			}
-			ac, _ := excelize.CoordinatesToCellName(1, rowNum)
-			_ = sw.SetRow(ac, cells, opts)
-		}
-		_ = sw.Flush()
-	}
-	if len(groups) == 0 {
-		const empty = "空"
-		f.NewSheet(empty)
-		for i, h := range headers {
-			f.SetCellStr(empty, cell(i+1, 1), h)
-		}
-	}
-	return f, nil
-}
-
-// assetCells 明细行单元格值列表（v6.7.0 从 writeAssetRow 拆出，供流式写入复用）。
-func assetCells(rowNum int, a *model.Asset) []any {
-	status := "在线"
-	if a.RemovedAt != nil {
-		status = "已下线"
-	}
-	host := a.Host
-	if host == "" {
-		host = a.IP
-	}
-	return []any{rowNum, host, a.IP, a.Port, a.Service, a.Scheme, a.Title, a.Server, a.StatusCode, cdnText(a.CDN), a.Source,
-		a.Fingerprint, a.Tags, a.Note,
-		a.FirstSeenAt.Format("2006-01-02 15:04"), a.LastSeenAt.Format("2006-01-02 15:04"), status}
-}
-
 // FromProjectDomains 导出「仅域名」工作簿：每个根域名 sheet 内一行一个域名，
 // 该域名的全部 IP / 端口 / 服务合并进同一行（逗号分隔），并按变动状态标色。
-func FromProjectDomains(st *store.Store, proj *model.Project) (*excelize.File, error) {
+// v6.15：汇总 sheet 接入封面模板（人员/单位/部门，导出面板填写或已存模板）。
+func FromProjectDomains(st *store.Store, proj *model.Project, person, unit, dept string) (*excelize.File, error) {
 	assets, _, err := st.ListAssets(proj.ID, "", "", "", false, 1000000, 0)
 	if err != nil {
 		return nil, err
@@ -153,10 +40,17 @@ func FromProjectDomains(st *store.Store, proj *model.Project) (*excelize.File, e
 	f.SetCellStr(summarySheet, "B3", proj.TargetsRaw)
 	f.SetCellStr(summarySheet, "A4", "导出时间")
 	f.SetCellStr(summarySheet, "B4", time.Now().Format("2006-01-02 15:04:05"))
-	f.SetCellStr(summarySheet, "A5", "域名数")
-	f.SetCellValue(summarySheet, "B5", len(allDomains))
+	// v6.15：封面三行（值可为空，与 Word 封面留空待填口径一致）。
+	f.SetCellStr(summarySheet, "A5", "人员")
+	f.SetCellStr(summarySheet, "B5", person)
+	f.SetCellStr(summarySheet, "A6", "单位")
+	f.SetCellStr(summarySheet, "B6", unit)
+	f.SetCellStr(summarySheet, "A7", "部门")
+	f.SetCellStr(summarySheet, "B7", dept)
+	f.SetCellStr(summarySheet, "A8", "域名数")
+	f.SetCellValue(summarySheet, "B8", len(allDomains))
 	groups := groupByRoot(assets)
-	row := 5
+	row := 9
 	f.SetCellStr(summarySheet, cell(1, row), "根域名/目标")
 	f.SetCellStr(summarySheet, cell(2, row), "域名数")
 	f.SetCellStr(summarySheet, cell(3, row), "Sheet 名")

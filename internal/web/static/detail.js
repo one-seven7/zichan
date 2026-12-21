@@ -176,8 +176,7 @@ async function renderDetail(id, q, root) {
     <button class="btn small" onclick="toggleRemoved('${id}')">${detail.showRemoved ? '隐藏已下线' : '显示已下线'}</button>
     <button class="btn small primary" onclick="triggerScan('${id}')">重新扫描</button>
     <button class="btn small" onclick="showImportForm('${id}')">批量导入</button>
-    <button class="btn small" onclick="exportProject('${id}','')">导出明细</button>
-    <button class="btn small" onclick="exportProject('${id}','domains')">导出仅域名</button>
+    <button class="btn small" onclick="showExportPanel('${id}')">导出</button>
     ${assets.total > 500 ? `<span class="muted">第 ${page} 页 / 共 ${Math.ceil(assets.total / 500)} 页</span>
     <button class="btn small" onclick="pageAssets(${page - 1})" ${page <= 1 ? 'disabled' : ''}>上一页</button>
     <button class="btn small" onclick="pageAssets(${page + 1})" ${page * 500 >= assets.total ? 'disabled' : ''}>下一页</button>` : ''}
@@ -447,3 +446,40 @@ function renderHostDetail(host, d) {
 
 /* 初始渲染由 app.js 在 DOMContentLoaded 后统一执行（此处不再顶层调用 render()，
    避免 detail.js 先于 diff.js 执行时进入 #/diff 路由引发跨文件初始化顺序问题）。 */
+
+/* showExportPanel 导出面板（v6.15）：封面信息（人员/单位/部门）可填写并保存为
+   封面模板（下次导出自动带出）；Excel 台账 / 仅域名 / Word 报告 / JSON 四种格式。
+   封面信息存 settings（report_person/unit/dept），Word 报告封面直接使用。 */
+async function showExportPanel(id) {
+  let cover = { person: '', unit: '', dept: '' };
+  try { cover = await api('/api/report/cover') || cover; } catch {}
+  $('#modal').innerHTML = `
+  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+    <div class="modal" style="width:460px">
+      <h3>导出项目资产</h3>
+      <div class="field"><label>封面信息（保存为模板，下次导出自动带出；仅 Word 报告使用）</label>
+        <input id="cv-person" placeholder="人员" value="${esc(cover.person || '')}" style="margin-bottom:6px">
+        <input id="cv-unit" placeholder="单位" value="${esc(cover.unit || '')}" style="margin-bottom:6px">
+        <input id="cv-dept" placeholder="部门" value="${esc(cover.dept || '')}"></div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">Word 报告打开后如未显示目录条目，允许更新域即可自动生成。</div>
+      <div class="field" style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn primary" onclick="coverExport('excel')">Excel 台账</button>
+        <button class="btn" onclick="coverExport('domains')">Excel 仅域名</button>
+        <button class="btn" onclick="coverExport('word')">Word 报告</button>
+        <button class="btn" onclick="coverExport('json')">JSON</button>
+      </div>
+      <div class="actions"><button type="button" class="btn" onclick="closeModal()">关闭</button></div>
+    </div>
+  </div>`;
+}
+
+/* coverExport 保存封面信息并按类型打开导出（type: excel/domains/word/json）。 */
+// v6.15：await 保存完成后再打开下载——消除 PUT 与导出读模板的并发竞态；
+// Word 与「仅域名」链接同时携带 person/unit/dept 查询参数，下载文件与面板输入强一致。
+async function coverExport(kind) {
+  await saveCoverTemplate();
+  const c = coverInputs();
+  const p = new URLSearchParams({ person: c.person, unit: c.unit, dept: c.dept });
+  const q = kind === 'excel' ? '' : '?' + (kind === 'domains' ? 'type=domains&' + p.toString() : 'format=' + kind + (kind === 'word' ? '&' + p.toString() : ''));
+  window.open(`/api/projects/${detail.id}/export${q}`, "_blank");
+}

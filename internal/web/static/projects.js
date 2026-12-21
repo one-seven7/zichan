@@ -18,27 +18,12 @@ function exportMenu(id, name) {
   </div>`;
 }
 
-/* exportAllWordDialog 全部项目合并导出 Word 整备报告确认弹窗（无输入项，一键下载；报告含目录页、封面人员/单位留空待填）。 */
-function exportAllWordDialog() {
-  $('#modal').innerHTML = `
-  <div class="modal-mask" onclick="if(event.target===this)closeModal()">
-    <div class="modal" style="width:460px">
-      <h3>导出全部项目 · Word 整备报告</h3>
-      <div class="field">
-        <p class="muted" style="margin:4px 0 10px">全部项目合并为一份 docx：封面 + 工具整理 + 每项目一章（章内按根域名分节，每表一页）。</p>
-        <button class="btn primary" style="width:100%;margin-top:8px" onclick="window.open('/api/export/word','_blank');closeModal()">导出</button>
-      </div>
-      <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button></div>
-    </div>
-  </div>`;
-}
-
 async function viewProjects() {
   const list = await api('/api/projects');
   app.innerHTML = `
   <div class="toolbar"><h2 style="margin:0">项目</h2><span class="muted">${list.length} 个</span>
     <span style="flex:1"></span>
-    <button class="btn" data-act="export-all-word">导出全部 Word</button>
+    <button class="btn" onclick="showExportAllPanel()">导出全部</button>
     <button class="btn primary" onclick="showProjectForm()">+ 新建项目</button></div>
   ${list.length ? `<div class="panel" style="padding:0"><table>
     <tr><th>项目</th><th>目标</th><th>间隔</th><th>状态</th><th>最近扫描</th><th style="width:340px">操作</th></tr>

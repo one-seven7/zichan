@@ -31,3 +31,4 @@ tmp_*
 # ---- 发版 zip 走 GitHub Release 资产，不入仓库（根锚定，历史误提交见 d509dd1）----
 /*.zip
 .claude/settings.local.json
+导出模板预览/
