@@ -36,7 +36,7 @@ import (
 )
 
 // Version 当前程序版本（发版时同步修改，或构建时用 ldflags 覆盖）。
-var Version = "v6.15.0"
+var Version = "v6.17.0"
 
 // Repo 更新源 GitHub 仓库（owner/repo）。
 // TODO: 上传 GitHub 后改成真实仓库地址，更新功能才能生效。
@@ -106,12 +106,37 @@ func latestRelease() (*Release, error) {
 	}
 	red, redErr := latestViaRedirect()
 	if redErr == nil {
+		// v6.16.0: the redirect fallback fabricates AssetURL from the naming
+		// convention without checking existence - verify before offering the
+		// update, otherwise Check() advertises an update whose download 404s
+		// three times and reports "全部下载源失败".
+		if red.AssetURL != "" && !verifyAssetURL(red.AssetURL) {
+			red.AssetURL = ""
+		}
 		return red, nil
 	}
 	if apiErr == nil {
 		return rel, nil // API 拿到版本号但没匹配资产：至少返回版本号供展示
 	}
 	return nil, fmt.Errorf("API: %v；重定向: %v", apiErr, redErr)
+}
+
+// verifyAssetURL HEAD-checks that the update asset actually exists (the redirect
+// fallback fabricates the URL from the naming convention without any existence
+// check - Check() would otherwise advertise an update that downloads three 404s).
+func verifyAssetURL(u string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == 200 || resp.StatusCode == 206
 }
 
 // latestViaAPI 调 GitHub API 取最新 Release 信息与符合命名约定的更新包地址。
@@ -497,8 +522,14 @@ func (m *Manager) install(data []byte) error {
 	if picked == nil {
 		return errors.New("更新包内未找到可执行文件")
 	}
+	// v6.16.0 best-effort integrity: reject absurdly small payloads (a valid
+	// release binary is >10MB; a truncated/fake entry would be far below).
+	if picked.UncompressedSize64 < 1<<20 {
+		return fmt.Errorf("更新包内可执行文件过小 (%d bytes)，疑似截断/伪造包", picked.UncompressedSize64)
+	}
 	newPath := m.exePath + ".new"
 	if err := copyZipEntry(picked, newPath); err != nil {
+		_ = os.Remove(newPath) // v6.16.0: clean the partial .new residue on failure
 		return fmt.Errorf("解压失败: %w", err)
 	}
 	oldPath := m.exePath + ".old"
@@ -508,8 +539,12 @@ func (m *Manager) install(data []byte) error {
 		return fmt.Errorf("备份旧程序失败: %w", err)
 	}
 	if err := os.Rename(newPath, m.exePath); err != nil {
-		_ = os.Rename(oldPath, m.exePath) // 回滚
-		_ = os.Remove(newPath)            // v6.6.1：清理半途的 .new 残留
+		// v6.16.0 rev2: rollback failure must not be swallowed - if both renames
+		// fail, the binary only exists as <exe>.old and the next start finds nothing.
+		if rbErr := os.Rename(oldPath, m.exePath); rbErr != nil {
+			return fmt.Errorf("新程序就位失败（%w），且回滚也失败（%v）——原程序已保留为 %s，请手动改回原名后重启", err, rbErr, oldPath)
+		}
+		_ = os.Remove(newPath) // v6.6.1：清理半途的 .new 残留
 		return fmt.Errorf("新程序就位失败: %w", err)
 	}
 	if runtime.GOOS != "windows" {
@@ -532,9 +567,13 @@ func copyZipEntry(f *zip.File, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, rc)
-	return err
+	if _, err := io.Copy(out, rc); err != nil {
+		_ = out.Close()
+		return err
+	}
+	// v6.16.0: check Close - a flush error would otherwise mark a truncated
+	// binary as installed (the tools-side copyZipEntry already does this).
+	return out.Close()
 }
 
 // byteCount 字节数人读格式。

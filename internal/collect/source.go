@@ -48,6 +48,11 @@ func RunSubdomainSources(ctx context.Context, proj *model.Project, tgt *Target, 
 			c = &URLScanCollector{Key: opt.Tools["urlscan_key"]}
 		case SrcDNSBrute:
 			c = &DNSBruteCollector{}
+		case SrcDDG:
+			// v6.17.0 DuckDuckGo 搜索引擎子域源（设置页开关，匿名可用）。
+			if opt.Tools["ddg_enabled"] == "1" {
+				c = &DDGCollector{}
+			}
 		case SrcSecurityTrails:
 			c = &SecurityTrailsCollector{Key: opt.Tools["securitytrails_key"]}
 		case SrcGitHub:
@@ -193,6 +198,13 @@ func RunHTTPSource(ctx context.Context, proj *model.Project, tgt *Target, enable
 // （fofa/hunter/quake/zoomeye/censys/shodan），
 // keys 为各平台凭据映射（缺失时对应采集器自行提示跳过）。
 func RunCyberspaceSources(ctx context.Context, proj *model.Project, tgt *Target, enabled []string, opt Options, keys map[string]string) ([]*model.Asset, error) {
+	// v6.16.0: parallelize the six cyberspace sources (previously serial - each
+	// carries a 30s timeout, up to ~3min serially per target; same pattern as
+	// RunSubdomainSources). Per-source recover so one panic no longer fails
+	// the whole scan run.
+	var mu sync.Mutex
+	sem := make(chan struct{}, 3)
+	var wg sync.WaitGroup
 	var out []*model.Asset
 	for _, name := range enabled {
 		var c Collector
@@ -212,19 +224,34 @@ func RunCyberspaceSources(ctx context.Context, proj *model.Project, tgt *Target,
 		default:
 			continue
 		}
+		name := name
 		if ctx.Err() != nil {
-			break
-		}
-		assets, err := c.Collect(ctx, proj, tgt, opt)
-		if err != nil {
-			opt.Logf("[%s] 采集失败: %v", name, err)
 			continue
 		}
-		out = append(out, assets...)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c Collector, name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if rec := recover(); rec != nil {
+					opt.Logf("[%s] panic: %v", name, rec)
+				}
+			}()
+			assets, err := c.Collect(ctx, proj, tgt, opt)
+			if err != nil {
+				opt.Logf("[%s] 采集失败: %v", name, err)
+			}
+			if len(assets) > 0 {
+				mu.Lock()
+				out = append(out, assets...)
+				mu.Unlock()
+			}
+		}(c, name)
 	}
+	wg.Wait()
 	return out, nil
 }
-
 // （RunSubdomainSources 内部按需新建采集器实例，注册表仅作按名取用兜底，
 // 凭据均走显式传参，无需锁外写共享实例——v6.6.1 删除 HookSources 的原
 // 数据竞争：Get() 取 RLock 后在锁外写共享采集器实例字段，并发扫描构成竞争。）

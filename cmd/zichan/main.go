@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"zichan/internal/collect"
 	"zichan/internal/config"
 	"zichan/internal/engine"
 	"zichan/internal/store"
@@ -20,6 +21,14 @@ import (
 )
 
 func main() {
+	// v6.16.0 fix: os.Exit skips ALL defers (st.Close / sched.Stop /
+	// StopWebhookPublisher / StopCleanup...), so the serveErr path left DB/WAL
+	// unclosed and contradicted the v6.6.1 comment. Defers must run before the
+	// exit code is applied: real work lives in run() int; main just maps it.
+	os.Exit(run())
+}
+
+func run() int {
 	exitCode := 0
 	cfgPath := flag.String("config", "config.yaml", "配置文件路径")
 	flag.Parse()
@@ -37,6 +46,14 @@ func main() {
 		fatal("打开数据库失败: %v", err)
 	}
 	defer st.Close()
+
+	// v6.16.0: one-time re-key of historical import rows' service naming
+	// (old import parse inferred service from scheme; scan products use
+	// collect.ServiceName - mismatches became permanent ghost rows). fn injected
+	// to avoid a store dependency on collect.
+	if err := st.MigrateImportServiceKeys(collect.ServiceName); err != nil {
+		fmt.Printf("import service migration failed (non-fatal): %v\n", err)
+	}
 
 	// 上次异常退出（崩溃/断电）可能把项目卡在 running：启动时统一复位，保证可再次扫描。
 	if n, err := st.ResetStuckScans(); err == nil && n > 0 {
@@ -105,9 +122,7 @@ func main() {
 	_ = httpSrv.Shutdown(ctx)
 	// v6.6.1：defer 链（sched.Stop / st.Close）执行完毕后按退出码退出，
 	// 启动失败（如端口被占）时进程退出码为 1，便于容器/脚本探测。
-	if exitCode != 0 {
-		os.Exit(exitCode)
-	}
+	return exitCode
 }
 
 func fatal(format string, args ...any) {

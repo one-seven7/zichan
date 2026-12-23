@@ -131,7 +131,7 @@ const (
 // AllSources 全部可选采集源（前端展示顺序）。
 var AllSources = []string{
 	SrcSubfinder, SrcCrtsh, SrcCertspotter, SrcChinaz, SrcIntelX, SrcURLScan,
-	SrcSecurityTrails, SrcGitHub, SrcVirusTotal,
+	SrcSecurityTrails, SrcGitHub, SrcVirusTotal, SrcDDG,
 	SrcDNSBrute, SrcResolve, SrcPortScan, SrcNaabu, SrcNmap,
 	SrcHTTPProbe, SrcFOFA, SrcHunter, SrcQuake, SrcZoomEye, SrcCensys, SrcShodan,
 	SrcOneForAll,
@@ -143,6 +143,7 @@ var SourceDescriptions = map[string]string{
 	SrcSecurityTrails: "SecurityTrails 被动 DNS 历史（需在设置页配置 securitytrails_key，检索历史子域）",
 	SrcGitHub:      "GitHub 代码搜索（需在设置页配置 github_token，检索公开代码中的子域/内网泄露）",
 	SrcVirusTotal:  "VirusTotal 历史子域（需在设置页配置 virustotal_key，免费 500 次/天）",
+	SrcDDG:        "DuckDuckGo 搜索引擎子域（设置页 ddg_enabled=1 开启，匿名可用，最佳努力型源）",
 	SrcCrtsh:       "crt.sh 证书透明度日志子域名收集",
 	SrcCertspotter: "Certspotter 证书透明度子域收集（匿名可用，可配 token 提升配额）",
 	SrcChinaz:      "站长之家子域查询（需在设置页配置 chinaz_key）",
@@ -188,35 +189,29 @@ const (
 //   "python C:\\tools\\oneforall.py {{target}}" 写法，{{target}} 运行时替换为目标。
 // 返回 program 与 argsTemplate（nil 表示无附加参数）。
 func ResolveToolPath(setting string) (string, []string) {
-	s := strings.TrimSpace(strings.ReplaceAll(setting, "\"", ""))
-	if s == "" {
-		return "", nil
-	}
-	// 命令行形态：python xxx.py [args...] / D:\\tools\\run.py --opt（支持 {{target}} 占位符）
-	if strings.ContainsAny(s, " \t") {
-		parts := strings.Fields(s)
-		prog := parts[0]
+	// v6.16.0: quote-aware parsing - paths with spaces (C:\Program Files\...)
+	// previously broke: quotes were stripped first, then Fields shredded the
+	// path into wrong argv. splitQuoted honors quotes; {{target}} still works.
+	if segs := splitQuoted(strings.TrimSpace(setting)); len(segs) > 0 {
+		prog := segs[0]
 		if p := LookPath(prog); p != "" {
-			return p, parts[1:]
+			return p, segs[1:]
 		}
 		if fileExists(prog) {
-			return prog, parts[1:]
+			return prog, segs[1:]
+		}
+		// v6.16.1 fix: restore the .exe-append fallback that existed before the
+		// quote-aware rework - a setting like C:\tools\naabu resolves to naabu.exe
+		// on disk; without it extension-less settings silently fell back to PATH
+		// detection and the tool became unavailable (doc comment above promises this).
+		if fileExists(prog + ".exe") {
+			return prog + ".exe", segs[1:]
 		}
 		return "", nil
-	}
-	// 纯路径形态
-	if p := LookPath(s); p != "" {
-		return p, nil
-	}
-	if fileExists(s) {
-		return s, nil
-	}
-	// Windows：路径不带扩展名时补 .exe 再试
-	if fileExists(s + ".exe") {
-		return s + ".exe", nil
 	}
 	return "", nil
 }
+
 
 // fileExists 路径存在且为普通文件。
 func fileExists(p string) bool {
@@ -298,4 +293,38 @@ func NormalizeIPv6(s string) string {
 		return ""
 	}
 	return ip.String()
+}
+
+// splitQuoted splits a tool-path setting into segments honoring double quotes:
+// spaces inside quotes stay within a segment; quote-free input keeps Fields
+// semantics. v6.16.0: paths with spaces (C:\Program Files\python.exe) previously
+// broke because quotes were stripped first, then Fields shredded the path.
+func splitQuoted(s string) []string {
+	if !strings.Contains(s, "\"") {
+		return strings.Fields(s)
+	}
+	var out []string
+	var cur strings.Builder
+	inQ := false
+	for _, r := range s {
+		switch {
+		case r == '"':
+			if inQ && cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+			inQ = !inQ
+		case (r == ' ' || r == '\t') && !inQ:
+			if cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
 }

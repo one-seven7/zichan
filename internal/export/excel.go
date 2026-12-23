@@ -175,6 +175,10 @@ func writeDomainSheet(f *excelize.File, sheet string, rows []domainRow) {
 
 // domainRow 域名聚合行（一行 = 一个域名，多 IP / 多端口合并）。
 type domainRow struct {
+	// v6.16.0: TLS/tech fields for the v2 domain sheet (first non-empty per group);
+	// fixes the 13-headers/12-values column shift in writeDomainSheet-v2.
+	TLSNotAfter *time.Time
+	Tech        string
 	Host     string
 	Root     string
 	IPs      []string
@@ -235,6 +239,14 @@ func aggregateDomains(assets []*model.Asset) []domainRow {
 		}
 		if g.Exposure == "" {
 			g.Exposure = a.Exposure
+		}
+		// v6.16.0: merge TLS earliest-expiry and first non-empty tech per group.
+		if a.TLSNotAfter != nil && (g.TLSNotAfter == nil || a.TLSNotAfter.Before(*g.TLSNotAfter)) {
+			t := *a.TLSNotAfter
+			g.TLSNotAfter = &t
+		}
+		if g.Tech == "" {
+			g.Tech = a.Tech
 		}
 		if g.Status == 0 {
 			g.Status = a.StatusCode

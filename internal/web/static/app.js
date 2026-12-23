@@ -100,6 +100,12 @@ function render() {
   else view = routes[name] || viewDashboard;
   clearInterval(dashboardTimer);
   dashboardTimer = null;
+  // v6.16.0 fix: leave settings view -> stop tool/update download polling;
+  // renderTools/renderUpdate recreate the timers when the view is re-entered.
+  clearInterval(toolsTimer);
+  toolsTimer = null;
+  clearInterval(updateTimer);
+  updateTimer = null;
   Promise.resolve(view()).then(() => {
     // v6.12.0：仍在仪表盘路由时 30s 自动刷新统计
     if (name === 'dashboard' || (location.hash.replace('#/', '') || 'dashboard').split('?')[0] === 'dashboard') {
@@ -297,7 +303,7 @@ async function viewEvents(type) {
       <option value="">全部项目</option>
       ${projects.map((p) => `<option value="${p.id}" ${p.id === eventsFilter.project ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
     </select>
-    <select id="typeSel" onchange="viewEvents(this.value)">
+    <select id="typeSel" onchange="viewEvents(this.value).catch((e) => toast('加载失败: ' + e.message, true))">
       ${opts.map((t) => `<option value="${t}" ${t === type ? 'selected' : ''}>${t === '' ? '全部类型' : (typeLabel[t] || t)}</option>`).join('')}
     </select>
     <button class="btn small" onclick="toggleEventsView()">${agg ? '切到明细' : '切到域名聚合'}</button>
@@ -319,12 +325,12 @@ function exportEvents() {
 
 function toggleEventsView() {
   eventsFilter.agg = eventsFilter.agg === false;
-  viewEvents();
+  viewEvents().catch((e) => toast('加载失败: ' + e.message, true));
 }
 
 function filterEventsByProject(pid) {
   eventsFilter.project = pid;
-  viewEvents();
+  viewEvents().catch((e) => toast('加载失败: ' + e.message, true));
 }
 
 /* ---------- 设置 ---------- */
@@ -356,6 +362,11 @@ const SETTING_FIELDS = [
   { name: 'webhook_url', label: 'Webhook 通知地址（事件产生时 POST，空 = 关闭）', section: '系统功能', type: 'text', ph: '例：https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx' },
   { name: 'webhook_secret', label: 'Webhook 签名头（可选，请求头 X-Zichan-Secret）', section: '系统功能', type: 'text' },
   { name: 'webhook_ignore', label: 'Webhook 噪音过滤（逗号分隔关键词，项目名/消息命中即不推送）', section: '系统功能', type: 'text' },
+  { name: 'alert_flap_dedup_min', label: '事件抖动抑制窗口（分钟，0=关；同资产同类型事件窗口内不重复推送）', section: '系统功能', type: 'text' },
+  { name: 'alert_quiet_hours', label: '静默时段（如 23:00-08:00，空=关；时段内事件只落库不推送）', section: '系统功能', type: 'text' },
+  { name: 'path_dict', label: '路径字典（逗号/换行分隔，如 /admin 或 /admin::关键词；配合高危暴露面开关使用，≤50 条）', section: '系统功能', type: 'text' },
+  { name: 'report_logo', label: 'Word 封面 Logo（PNG data URL，形如 data:image/png;base64,...，≤512KB，空=不嵌入）', section: '系统功能', type: 'text' },
+  { name: 'ddg_enabled', label: 'DuckDuckGo 子域源（1=启用，补充被动子域收集）', section: '系统功能', type: 'text' },
   { name: 'api_token', label: 'API Token（程序化调用凭证，请求头 X-API-Token；空 = 禁用）', section: '系统功能', type: 'text' },
   { name: 'max_concurrent_scans', label: '全局并发扫描上限（0 = 不限制）', section: '系统功能', type: 'text', ph: '例：3——超过后新扫描排队等待，避免多项目同时扫描打爆资源' },
   { name: 'event_retention_days', label: '事件保留天数（空 = 永久保留）', section: '系统功能', type: 'text' },
@@ -385,7 +396,7 @@ async function viewSettings() {
       return `<div class="field checks"><label><input type="checkbox" name="${esc(f.name)}" ${s[f.name] === '1' ? 'checked' : ''}>${esc(f.label)}</label></div>`;
     }
     const vbtn = (f.section === '网络空间测绘平台' && !f.noverify)
-      ? `<div style="margin-top:6px"><button type="button" class="btn small" onclick="return verifyKey('${esc(f.name)}')">✅ 验证此 Key</button> <span id="vb-${esc(f.name)}" class="muted"></span></div>` : '';
+      ? `<div style="margin-top:6px"><button type="button" class="btn small" onclick="return verifyKey('${esc(f.verify || f.name)}', '${esc(f.name)}')">✅ 验证此 Key</button> <span id="vb-${esc(f.name)}" class="muted"></span></div>` : '';
     return `<div class="field"><label>${esc(f.label)}</label><input type="${f.type || 'text'}" name="${esc(f.name)}" ${f.ph ? `placeholder="${esc(f.ph)}"` : ''} value="${esc(s[f.name] || '')}"></div>${vbtn}`;
   }).join('');
   const hint = (txt) => txt ? `<p class="muted" style="margin:4px 0 14px">${txt}</p>` : '';
@@ -448,9 +459,11 @@ function switchSetTab(id) {
   document.querySelectorAll('.spane').forEach((p) => { p.hidden = p.dataset.pane !== id; });
 }
 
-/* verifyKey 在线验证平台 key：先静默保存再验证，保证后端拿到当前输入值。 */
-async function verifyKey(name) {
-  const out = $(`#vb-${name}`);
+/* verifyKey 在线验证平台 key：先静默保存再验证，保证后端拿到当前输入值。
+   v6.16.1: name=后端验证键（f.verify||f.name），field=DOM 字段名（结果 span id 后缀）。
+   两者对 censys 不同（censys vs censys_id），此前单参数导致结果 span 永远找不到（按钮静默无反应）。 */
+async function verifyKey(name, field) {
+  const out = $(`#vb-${field || name}`);
   if (!out) return false;
   const btn = out.parentElement.querySelector('button');
   if (btn) { btn.disabled = true; btn.textContent = '验证中…'; }

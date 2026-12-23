@@ -24,6 +24,8 @@ type ReportInput struct {
 	Assets      []*model.Asset
 	Events      []*model.AssetEvent
 	ToolVersion string
+	// Logo v6.17.0 封面 Logo（PNG 字节，来自设置 report_logo；nil=无，输出与旧版一致）。
+	Logo         []byte
 	// v6.15 封面信息（导出弹窗填写，随封面模板保存复用；空 = 留空待填）。
 	Person string
 	Unit   string
@@ -468,7 +470,14 @@ func FromReportExcel(ins []ReportInput) (*excelize.File, error) {
 	// ---------- Sheet6 变动事件 ----------
 	const ev = "变动事件"
 	_, _ = f.NewSheet(ev)
-	writeHeaderRow(f, ev, 1, []string{"时间", "类型", "域名", "IP", "端口", "详情"}, st)
+	// v6.16.0 fix: multi-project export writes a per-row project column - the
+	// header must include it too (data column G previously had no header), and
+	// the redundant explicit G-cell write (same value twice) is dropped.
+	evHead := []string{"时间", "类型", "域名", "IP", "端口", "详情"}
+	if multi {
+		evHead = append(evHead, "项目")
+	}
+	writeHeaderRow(f, ev, 1, evHead, st)
 	for i, e := range allEvents {
 		row := i + 2
 		style := st.cell
@@ -481,7 +490,6 @@ func FromReportExcel(ins []ReportInput) (*excelize.File, error) {
 		vals := []any{e.CreatedAt.Format("2006-01-02 15:04"), e.Type, e.Host, e.IP, e.Port, e.Detail}
 		if multi {
 			vals = append(vals, projNames[e.ProjectID])
-			writeCellStr(f, ev, "G", row, projNames[e.ProjectID], style)
 		}
 		for j, v := range vals {
 			writeCellStr(f, ev, colLetters[j], row, v, style)
@@ -506,6 +514,14 @@ func reportDistributions(assets []*model.Asset) ([][2]string, [][2]string, [][2]
 	return countTop(tech, 8), countTop(ports, 8), countTop(srcs, 8)
 }
 
+// tlsCellText TLS 到期列文本（nil 安全）。
+func tlsCellText(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.Format("2006-01-02")
+}
+
 // writeDomainSheetV2 域名聚合 sheet（带 TLS/技术栈列与状态着色）。
 func writeDomainSheetV2(f *excelize.File, sheet string, rows []domainRow, st repStyles) {
 	head := []string{"域名", "IP", "端口", "服务", "标题", "技术栈", "状态码", "CDN", "TLS 到期", "来源", "首次发现", "最后在线", "状态"}
@@ -521,8 +537,8 @@ func writeDomainSheetV2(f *excelize.File, sheet string, rows []domainRow, st rep
 			style = st.green
 		}
 		vals := []any{r.Host, strings.Join(r.IPs, ", "), strings.Join(intStrings(r.Ports), ","),
-			strings.Join(r.Services, ","), r.Title, "", r.Status, cdnText(r.CDN),
-			r.Source, r.First.Format("2006-01-02"), r.Last.Format("2006-01-02"), status}
+			strings.Join(r.Services, ","), r.Title, r.Tech, r.Status, cdnText(r.CDN),
+			tlsCellText(r.TLSNotAfter), r.Source, r.First.Format("2006-01-02"), r.Last.Format("2006-01-02"), status}
 		for j, v := range vals {
 			writeCellStr(f, sheet, colLetters[j], rowNum, v, style)
 		}

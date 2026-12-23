@@ -119,6 +119,7 @@ func (s *Server) handleMultiDiff(w http.ResponseWriter, r *http.Request) {
 	// v6.6.1：限制每项目拉取上限（可 ?limit= 覆盖，硬上限 20000）——原先 1,000,000
 	// 全量拉取 + 前端一次性渲染，两项目各数万域名时页面冻结数秒。
 	limit := atoi(q.Get("limit"), 5000)
+	// v6.16.0 rev2: single gofmt-style clamp, keeps the documented multi-diff hard cap.
 	if limit > 20000 {
 		limit = 20000
 	}

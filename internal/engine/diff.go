@@ -142,6 +142,12 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	removedEvStart := len(events)
 	emptyRound := len(all) == 0 && len(prev) > 0
 	for _, pa := range prev {
+		// v6.16.0 fix: empty-round guard now covers events too - previously only
+		// MarkAssetsRemovedBatch was gated, so a single network blip still flooded
+		// fake "removed" events (emitted, stored, pushed) and repeated next round.
+		if emptyRound {
+			continue
+		}
 		base := assetStoreKey(pa.Host, pa.IP, pa.Port, "")
 		if seen[base] {
 			// 本轮同 base 在场：精确 service 命中的自然保留；旧格式无 service 行
@@ -190,17 +196,29 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	// v6.13.3：WS/Webhook 实时推送移到事件落库之后——原实现 putEvent 生成即推送，
 	// 超过 maxEventsPerRun 被截断丢弃的事件也会推送到实时通道，通知口径与事件页 /
 	// 仪表盘统计不一致；现在只推送实际落库的事件。
-	for _, ev := range events {
-		notify.Publish(notify.KindEvent, proj.Name, eventLabel(ev.Type)+" "+ev.Detail)
+	// v6.17.0 降噪推送：抖动抑制 + 静默时段 + 同根域摘要合并。
+	hostRoots := map[string]string{}
+	for _, a := range prev {
+		if a.Host != "" {
+			hostRoots[a.Host] = a.Root
+		}
 	}
+	for _, a := range all {
+		if a.Host != "" && hostRoots[a.Host] == "" {
+			hostRoots[a.Host] = a.Root
+		}
+	}
+	p.publishEvents(proj, events, hostRoots)
 	msg := fmt.Sprintf("total=%d added=%d removed=%d changed=%d", res.Total, res.Added, res.Removed, res.Changed)
 	if emptyRound {
 		msg += "（本轮采集为空，疑似源/网络异常，已跳过下线对比）"
 	}
 	// v6.7.1：Events 记录截断后的实际落库数（sensitive/exposure 一并计入统计口径）。
-	res.Events = len(events)
+	// v6.16.0 fix: emit expiry events BEFORE counting so tls_expiry/domain_expiry
+	// land in res.Events (previously excluded from dashboard/workbench counts).
+	expiryN := p.emitExpiryEvents(proj, all)
+	res.Events = len(events) + expiryN
 	// v6.9.0 到期告警：TLS 证书 / 域名 WHOIS 临期（<30 天）记事件（30 天内同资产去重）。
-	p.emitExpiryEvents(proj, all)
 	if err := p.Store.FinishRun(runID, "done", msg, res.Total, res.Added, res.Removed, res.Changed); err != nil {
 		return nil, err
 	}
@@ -209,13 +227,18 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 
 // emitExpiryEvents 扫描入库后检查 TLS 证书与域名 WHOIS 临期（<30 天），
 // 记 tls_expiry / domain_expiry 事件（30 天内同项目同资产键去重，避免每轮刷屏）。
-func (p *Pipeline) emitExpiryEvents(proj *model.Project, all []*model.Asset) {
+func (p *Pipeline) emitExpiryEvents(proj *model.Project, all []*model.Asset) (emitted int) {
 	for _, a := range all {
 		host := a.Host
 		if host == "" {
 			host = a.IP
 		}
-		key := host + "|" + itoa(a.Port)
+		// v6.16.0 rev2: the tls_expiry KEY must stay IP-independent ("host|port",
+		// the legacy format). HasRecentEvent dedups by exact asset_key match - an
+		// EventAssetKey (host|ip|port) would re-alert once per distinct IP inside
+		// the 30-day window (CDN/multi-A domains rotate IPs) and fire up to N
+		// events per round for multi-A records. Display columns keep host/ip/port.
+		key := host + "|" + strconv.Itoa(a.Port)
 		// TLS 证书临期
 		if a.TLSNotAfter != nil {
 			days := int(time.Until(*a.TLSNotAfter).Hours() / 24)
@@ -223,6 +246,7 @@ func (p *Pipeline) emitExpiryEvents(proj *model.Project, all []*model.Asset) {
 				detail := fmt.Sprintf("TLS 证书将于 %d 天后到期（%s）: %s", days, a.TLSNotAfter.Format("2006-01-02"), displayKey(a))
 				_ = p.Store.InsertEvent(&model.AssetEvent{ProjectID: proj.ID, Type: "tls_expiry", AssetKey: key, Host: a.Host, IP: a.IP, Port: a.Port, Detail: detail})
 				notify.Publish(notify.KindEvent, proj.Name, "⚠️ "+detail)
+				emitted++
 			}
 		}
 		// 域名 WHOIS 到期临期（extra.dns.whois.expiry，仅根域行）
@@ -230,15 +254,19 @@ func (p *Pipeline) emitExpiryEvents(proj *model.Project, all []*model.Asset) {
 			if expStr := whoisExpiryFromExtra(a.Extra); expStr != "" {
 				if exp, err := time.Parse("2006-01-02", expStr); err == nil {
 					days := int(time.Until(exp).Hours() / 24)
-					if days >= 0 && days < 30 && !p.Store.HasRecentEvent(proj.ID, "domain_expiry", a.Host, 30) {
+					// v6.16.0: domain_expiry key also converged on EventAssetKey.
+					dkey := store.EventAssetKey(a.Host, "", 0)
+					if days >= 0 && days < 30 && !p.Store.HasRecentEvent(proj.ID, "domain_expiry", dkey, 30) {
 						detail := fmt.Sprintf("域名将于 %d 天后到期（%s）: %s", days, expStr, a.Host)
-						_ = p.Store.InsertEvent(&model.AssetEvent{ProjectID: proj.ID, Type: "domain_expiry", AssetKey: a.Host, Host: a.Host, IP: "", Port: 0, Detail: detail})
+						_ = p.Store.InsertEvent(&model.AssetEvent{ProjectID: proj.ID, Type: "domain_expiry", AssetKey: dkey, Host: a.Host, IP: "", Port: 0, Detail: detail})
 						notify.Publish(notify.KindEvent, proj.Name, "⚠️ "+detail)
+						emitted++
 					}
 				}
 			}
 		}
 	}
+	return emitted
 }
 
 // whoisExpiryFromExtra 从资产 extra（JSON）读取 dns.whois.expiry。
@@ -382,6 +410,112 @@ func eventLabel(t string) string {
 }
 
 // LogRequest 供 HTTP 层打印 API 访问日志。
+// publishEvents v6.17.0 事件降噪推送：
+//  ① 抖动抑制（settings alert_flap_dedup_min，默认 0=关）——同 project+type+asset_key
+//    在窗口内已有事件时本条只落库不推送（CDN 轮换 IP 导致的
+//    removed/back 反复刷屏）；
+//  ② 静默时段（settings alert_quiet_hours，如 "23:00-08:00"，空=关）——窗口内
+//    全部事件只落库不推送；
+//  ③ 同根域摘要合并——同根域可推送事件 >3 条时合并为一条计数摘要
+//    （"根域 x.com：新增 3、下线 2"），小量变动仍逐条推送保留细节。
+func (p *Pipeline) publishEvents(proj *model.Project, events []*model.AssetEvent, hostRoots map[string]string) {
+	if len(events) == 0 {
+		return
+	}
+	flapMin := 0
+	if v, _ := p.Store.GetSetting("alert_flap_dedup_min"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			flapMin = n
+		}
+	}
+	if quietHoursNow(p.Store) {
+		return // 静默时段：只落库不推送
+	}
+	keep := make([]bool, len(events))
+	for i, ev := range events {
+		if flapMin > 0 && ev.AssetKey != "" &&
+			p.Store.HasRecentEventWithin(proj.ID, ev.Type, ev.AssetKey, time.Duration(flapMin)*time.Minute) {
+			continue // 抖动：本条只落库
+		}
+		keep[i] = true
+	}
+	// 按根域分组（保序）；Root 无法归属时回退用 Host 本身。
+	type evGroup struct {
+		root string
+		idx  []int
+	}
+	order := []string{}
+	groups := map[string]*evGroup{}
+	for i, ev := range events {
+		if !keep[i] {
+			continue
+		}
+		rk := ev.Host
+		if r, ok := hostRoots[ev.Host]; ok && r != "" {
+			rk = r
+		}
+		g := groups[rk]
+		if g == nil {
+			g = &evGroup{root: rk}
+			groups[rk] = g
+			order = append(order, rk)
+		}
+		g.idx = append(g.idx, i)
+	}
+	for _, rk := range order {
+		g := groups[rk]
+		if len(g.idx) <= 3 {
+			for _, i := range g.idx {
+				ev := events[i]
+				notify.Publish(notify.KindEvent, proj.Name, eventLabel(ev.Type)+" "+ev.Detail)
+			}
+			continue
+		}
+		counts := map[string]int{}
+		typeOrder := []string{}
+		for _, i := range g.idx {
+			t := events[i].Type
+			if _, seen := counts[t]; !seen {
+				typeOrder = append(typeOrder, t)
+			}
+			counts[t]++
+		}
+		parts := ""
+		for _, t := range typeOrder {
+			if parts != "" {
+				parts += "、"
+			}
+			parts += eventLabel(t) + " " + strconv.Itoa(counts[t])
+		}
+		notify.Publish(notify.KindEvent, proj.Name, "["+rk+"] "+parts)
+	}
+}
+
+// quietHoursNow 读取 alert_quiet_hours（"HH:MM-HH:MM"，支持跨午夜）并判断当前是否
+// 处于静默时段。空或解析失败→不静默。
+func quietHoursNow(st *store.Store) bool {
+	v, _ := st.GetSetting("alert_quiet_hours")
+	parts := strings.SplitN(strings.TrimSpace(v), "-", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	from, err1 := time.Parse("15:04", strings.TrimSpace(parts[0]))
+	to, err2 := time.Parse("15:04", strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	cur := time.Now().Hour()*60 + time.Now().Minute()
+	fm := from.Hour()*60 + from.Minute()
+	tm := to.Hour()*60 + to.Minute()
+	if fm == tm {
+		return false
+	}
+	if fm < tm {
+		return cur >= fm && cur < tm
+	}
+	return cur >= fm || cur < tm
+}
+
 func LogRequest(method, path string, status int) {
 	fmt.Printf("[%s] %s %s -> %d\n", time.Now().Format("15:04:05"), method, path, status)
 }

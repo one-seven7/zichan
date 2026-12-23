@@ -40,7 +40,10 @@ func (g *GitHubCollector) Collect(ctx context.Context, proj *model.Project, tgt 
 	}
 	q := url.QueryEscape(`"` + tgt.Root + `"`)
 	u := githubSearchAPI + "?q=" + q + "&per_page=30"
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Authorization", "Bearer "+g.Token)
 	req.Header.Set("Accept", "application/vnd.github.text-match+json")
 	req.Header.Set("User-Agent", "zichan/1.0")

@@ -2,8 +2,10 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 
 
@@ -63,6 +65,7 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 		projectID = id
 	}
 	limit := atoi(q.Get("limit"), 100)
+	if limit > 1000 { limit = 1000 } // v6.16.0: bounded to avoid whole-table materialization
 	offset := atoi(q.Get("offset"), 0)
 	eventType := q.Get("type")
 	if q.Get("agg") != "0" {
@@ -166,7 +169,9 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.FileName(p, true)))
 		if err := f.Write(w); err != nil {
-			writeErr(w, 500, "写出 Excel 失败: "+err.Error())
+			// v6.16.0 fix: 200+partial already sent - a JSON error tail only makes
+			// a corrupt file; log instead of writeErr.
+			fmt.Fprintf(os.Stderr, "export domains-xlsx write failed: %v\n", err)
 		}
 		return
 	}
@@ -183,6 +188,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(export.FileName(p, false)))
 	if err := f.Write(w); err != nil {
-		writeErr(w, 500, "写出 Excel 失败: "+err.Error())
+		// v6.16.0 fix: 200+partial already sent - log instead of writeErr
+		fmt.Fprintf(os.Stderr, "export excel-v2 write failed: %v\n", err)
 	}
 }

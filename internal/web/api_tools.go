@@ -162,6 +162,12 @@ func (s *Server) handleToolEnable(w http.ResponseWriter, r *http.Request) {
 			py = defaultPythonLauncher() // 容器/Linux 为 python3，Windows 为 python
 		}
 		value = py + " " + path
+		if strings.ContainsAny(value, " \t") {
+			// v6.16.0: quote both segments when spaces are involved - the reader
+			// (collect.ResolveToolPath) now parses quote-aware, so
+			// "C:\Program Files\python.exe" "C:\...\oneforall.py" resolves correctly.
+			value = "\"" + py + "\" \"" + path + "\""
+		}
 	}
 	if err := s.Store.SetSetting(key, value); err != nil {
 		writeErr(w, 500, "写入配置失败: "+err.Error())

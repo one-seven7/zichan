@@ -87,7 +87,7 @@ func httpStatusText(code int) string {
 
 // wordToolSection 工具整理章节（模板固定文案；逐行无 spacing 对齐用户模板）。
 func wordToolSection() []any {
-	out := []any{paraH2("1.工具整理"), paraBody12("使用工具:")}
+	out := []any{paraH2("二.工具整理"), paraBody12("使用工具:")}
 	for _, t := range []string{"subfinder", "Layer子域名挖掘机", "web finder", "httpx"} {
 		out = append(out, paraBody12(t))
 	}

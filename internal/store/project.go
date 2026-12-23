@@ -13,13 +13,13 @@ import (
 var ErrNotFound = errors.New("记录不存在")
 
 // 通用扫描列。
-const projectCols = `id,name,remark,targets_raw,sources_json,interval_min,status,last_scan_at,created_at,updated_at`
+const projectCols = `id,name,remark,targets_raw,sources_json,interval_min,cron_spec,status,last_scan_at,created_at,updated_at`
 
 func scanProject(row interface{ Scan(...any) error }) (*model.Project, error) {
 	var p model.Project
 	var lastScan, created, updated sql.NullString
 	if err := row.Scan(&p.ID, &p.Name, &p.Remark, &p.TargetsRaw, &p.SourcesJSON,
-		&p.IntervalMin, &p.Status, &lastScan, &created, &updated); err != nil {
+		&p.IntervalMin, &p.CronSpec, &p.Status, &lastScan, &created, &updated); err != nil {
 		return nil, err
 	}
 	if lastScan.Valid && lastScan.String != "" {
@@ -53,8 +53,8 @@ func (s *Store) CreateProject(p *model.Project) error {
 	if p.SourcesJSON == "" {
 		p.SourcesJSON = "[]"
 	}
-	_, err := s.db.Exec(`INSERT INTO projects(`+projectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		p.ID, p.Name, p.Remark, p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.Status, nil, fmtTime(now), fmtTime(now))
+	_, err := s.db.Exec(`INSERT INTO projects(`+projectCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Remark, p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.CronSpec, p.Status, nil, fmtTime(now), fmtTime(now))
 	if err != nil {
 		return fmt.Errorf("创建项目失败: %w", err)
 	}
@@ -64,8 +64,8 @@ func (s *Store) CreateProject(p *model.Project) error {
 // UpdateProject 更新项目可编辑字段。
 func (s *Store) UpdateProject(p *model.Project) error {
 	p.UpdatedAt = time.Now()
-	_, err := s.db.Exec(`UPDATE projects SET name=?, remark=?, targets_raw=?, sources_json=?, interval_min=?, status=?, updated_at=? WHERE id=?`,
-		p.Name, p.Remark, p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.Status, fmtTime(p.UpdatedAt), p.ID)
+	_, err := s.db.Exec(`UPDATE projects SET name=?, remark=?, targets_raw=?, sources_json=?, interval_min=?, cron_spec=?, status=?, updated_at=? WHERE id=?`,
+		p.Name, p.Remark, p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.CronSpec, p.Status, fmtTime(p.UpdatedAt), p.ID)
 	return err
 }
 
@@ -121,7 +121,7 @@ func (s *Store) ListProjects() ([]*model.Project, error) {
 // 原实现每分钟全表 ListProjects 后逐个过滤，项目多时是常驻的无效扫描。
 func (s *Store) ListDueProjects(cutoff time.Time) ([]*model.Project, error) {
 	rows, err := s.db.Query(`SELECT `+projectCols+` FROM projects
-		WHERE interval_min > 0 AND status <> 'running' AND (last_scan_at IS NULL OR last_scan_at <= ?)
+		WHERE (interval_min > 0 OR (cron_spec IS NOT NULL AND cron_spec <> '')) AND status <> 'running' AND (last_scan_at IS NULL OR last_scan_at <= ?)
 		ORDER BY created_at DESC`, fmtTime(cutoff))
 	if err != nil {
 		return nil, err
@@ -150,6 +150,10 @@ func (s *Store) DeleteProject(id string) error {
 		`DELETE FROM assets WHERE project_id=?`,
 		`DELETE FROM asset_events WHERE project_id=?`,
 		`DELETE FROM scan_runs WHERE project_id=?`,
+		// v6.16.0: also purge per-project dictionaries + quota-cache settings keys
+		// (previously orphaned rows/keys accumulated per deleted project).
+		`DELETE FROM import_dicts WHERE project_id=?`,
+		`DELETE FROM settings WHERE key LIKE 'qt_cache_%_'||?`,
 		`DELETE FROM projects WHERE id=?`,
 	} {
 		if _, err := tx.Exec(stmt, id); err != nil {

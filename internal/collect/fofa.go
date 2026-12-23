@@ -136,7 +136,7 @@ func (f *FOFACollector) searchPage(ctx context.Context, query, fields string, si
 	}
 	ub64 := base64.StdEncoding.EncodeToString([]byte(auth))
 	u := fmt.Sprintf("%s?key=%s&qbase64=%s&fields=%s&size=%d&page=%d",
-		fofaAPI, url.QueryEscape(ub64), qbase64, fields, size, page)
+		fofaAPI, url.QueryEscape(ub64), url.QueryEscape(qbase64), fields, size, page)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -147,6 +147,11 @@ func (f *FOFACollector) searchPage(ctx context.Context, query, fields string, si
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// v6.16.0 fix: check status before decoding - proxy/CDN/WAF HTML error
+	// pages decoded as JSON produced misleading parse errors.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s API HTTP %d", "FOFA", resp.StatusCode)
+	}
 	var fr fofaResp
 	if err := json.NewDecoder(resp.Body).Decode(&fr); err != nil {
 		return nil, fmt.Errorf("解析 FOFA 响应失败: %w", err)
@@ -188,8 +193,19 @@ func (f *FOFACollector) searchPage(ctx context.Context, query, fields string, si
 	return assets, nil
 }
 
-// splitHostPort 拆分 "host:port"。
+// splitHostPort 拆分 "host:port"。v6.16.0 fix: bare IPv6 ("2001:db8::1") has
+// multiple colons and no port segment - the old last-colon split mangled the
+// host and invented a bogus port; multi-colon values are now treated as a bare
+// host (port 0) unless they use the "[v6]:port" bracket form.
 func splitHostPort(s string) (string, int, bool) {
+	if strings.Count(s, ":") > 1 {
+		if i := strings.LastIndex(s, "]:"); i > 0 {
+			if port := atoi(s[i+2:]); port > 0 && port <= 65535 {
+				return strings.Trim(s[:i+1], "[]"), port, true
+			}
+		}
+		return strings.Trim(s, "[]"), 0, false
+	}
 	i := strings.LastIndex(s, ":")
 	if i < 0 {
 		return s, 0, false

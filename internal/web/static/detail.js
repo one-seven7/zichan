@@ -98,7 +98,8 @@ async function renderDetail(id, q, root) {
       <div style="display:flex;justify-content:space-between;margin-bottom:6px">
         <span>⏳ 扫描进行中：${stage}</span><b>${pct}%</b></div>
       <div style="background:var(--bg);border-radius:4px;height:8px;overflow:hidden">
-        <div style="width:${pct}%;height:100%;background:var(--accent);transition:width .6s"></div></div></div>`;
+        <div style="width:${pct}%;height:100%;background:var(--accent);transition:width .6s"></div></div>
+      <div style="margin-top:8px;text-align:right"><button type="button" class="btn small" onclick="stopScan('${id}')">⏹ 停止扫描</button></div></div>`;
     progressTimer = setInterval(async () => {
       // v6.6.1：离开详情页（hash 不再是本项目）时停止轮询，防止扫描结束时把用户
       // 当前所在页面劫持回旧详情页（与 app.js render() 的统一清理双保险）。
@@ -165,8 +166,9 @@ async function renderDetail(id, q, root) {
   app.innerHTML = `
   <div class="toolbar"><a class="btn small" href="#/projects">← 返回</a><h2 style="margin:0">${esc(p.name)}</h2>
     ${statusTag(p.status)}<span class="muted mono">${esc(p.targets_raw)}</span><span class="muted">${assets.total} 条${agg ? ` / 聚合 ${items.length} 行` : ''}</span>
+    ${detail.iconHash ? `<span class="tag cdn" style="cursor:pointer" title="点击清除图标筛选" onclick="clearIconFilter('${id}')">图标筛选: ${esc(String(detail.iconHash).slice(0, 8))} ✕</span>` : ''}
     <span style="flex:1"></span>
-    <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter'){detail.page=1;reloadDetail('${id}')">
+    <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter'){detail.page=1;reloadDetail('${id}')}">
     <select id="rootSel" onchange="reloadDetail('${id}')"><option value="">全部目标</option>
       ${rootOpts.map(([v, label]) => `<option value="${esc(v)}" ${v === root ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
     <select id="tagSel" onchange="filterByTag('${id}')"><option value="">全部标签</option>
@@ -195,7 +197,9 @@ async function renderDetail(id, q, root) {
       <td style="color:var(--yellow)">${r.changed}</td><td class="wrap">${esc(r.message)}</td></tr>`).join('')}</table>`
       : '<div class="empty">尚无扫描记录</div>'}
   </div>
+  <div class="panel"><h3>快照对比</h3><div id="snapBox"><div class="muted">加载中…</div></div></div>
   <div id="modal"></div>`;
+  loadSnapshots(id);
 }
 /* hostLink 域名单元格：名称可点击（弹窗查看该域名全部明细与变动历史），
    有 scheme 时附「↗」站点直达链接，末尾附「🗑️」手动删除入口（不属于本项目的域名可移除，
@@ -262,6 +266,25 @@ function reloadDetail(id) {
   const q = $('#q') ? $('#q').value.trim() : '';
   const root = $('#rootSel') ? $('#rootSel').value : '';
   renderDetail(id, q, root).catch((e) => toast(e.message, true));
+}
+
+/* stopScan v6.16.0：请求停止进行中的扫描（手动 + 定时扫描共用 Cancels 注册表）。 */
+async function stopScan(id) {
+  if (!confirm('确认停止该项目的扫描？')) return;
+  try {
+    await api(`/api/projects/${id}/scan/stop`, { method: 'POST' });
+    toast('已发送停止请求');
+    reloadDetail(id);
+  } catch (e) {
+    toast('停止失败: ' + e.message, true);
+  }
+}
+
+/* clearIconFilter v6.16.0：清除 favicon 图标筛选（此前一旦设置无法从 UI 撤销）。 */
+function clearIconFilter(id) {
+  detail.iconHash = null;
+  detail.page = 1;
+  reloadDetail(id);
 }
 
 /* pageAssets 资产列表翻页（v6.7.1：500 条一页，筛选变化时重置回第 1 页）。 */
@@ -371,6 +394,8 @@ function renderHostDetail(host, d) {
   const dnsRec = (() => { const r0 = rows.find((x) => x.host === host && x.port === 0); if (!r0) return null; try { return JSON.parse(r0.extra || '{}').dns || null; } catch { return null; } })();
   const apiPaths = rows.flatMap((x) => { const e = (() => { try { return JSON.parse(x.extra || '{}'); } catch { return {}; } })(); return Array.isArray(e.api_paths) ? [e.api_paths] : []; })[0] || [];
   const whois = dnsRec && dnsRec.whois || null;
+  // v6.17.0: ASN 归属（任一资产 extra.asn，Team Cymru 标注）
+  const asn = rows.flatMap((x) => { const e = (() => { try { return JSON.parse(x.extra || '{}'); } catch { return {}; } })(); return e.asn ? [String(e.asn)] : []; })[0] || '';
   const alive = rows.some((x) => !x.removed_at);
   const removedN = rows.filter((x) => x.removed_at).length;
   const cdn = rows.some((x) => x.cdn);
@@ -409,6 +434,7 @@ function renderHostDetail(host, d) {
       <div class="kv-grid">
         ${detailKV('当前状态', alive ? '<span class="tag idle">在线</span>' : '<span class="tag removed">已下线</span>')}
         ${detailKV('CDN/负载均衡', cdn ? '<span class="tag cdn">是</span>' : '<span class="muted">否</span>')}
+        ${detailKV('ASN 归属', asn ? esc(asn) : '-')}
         ${detailKV(`IP（${ips.length}）`, ips.map((v) => esc(v)).join('<br>') || '-')}
         ${detailKV('端口', ports.join(', ') || '-')}
         ${detailKV('服务', svcs.map(esc).join(', ') || '-')}
@@ -482,4 +508,88 @@ async function coverExport(kind) {
   const p = new URLSearchParams({ person: c.person, unit: c.unit, dept: c.dept });
   const q = kind === 'excel' ? '' : '?' + (kind === 'domains' ? 'type=domains&' + p.toString() : 'format=' + kind + (kind === 'word' ? '&' + p.toString() : ''));
   window.open(`/api/projects/${detail.id}/export${q}`, "_blank");
+}
+
+/* ---------- 快照对比（v6.17.0） ---------- */
+
+/* loadSnapshots 拉取快照列表并渲染快照面板（创建按钮 + 双下拉 + 列表 + 结果容器）。 */
+async function loadSnapshots(id) {
+  const box = $('#snapBox');
+  if (!box) return;
+  let items = [];
+  try {
+    const r = await api(`/api/projects/${id}/snapshots`);
+    items = (r && r.items) || [];
+  } catch {}
+  detail.snapshots = items;
+  const opts = items.map((s) => `<option value="${s.id}">${esc(s.label)}（${esc(fmtTime(s.created_at))}）</option>`).join('');
+  box.innerHTML = `
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+      <button type="button" class="btn small primary" onclick="createSnapshot('${id}')">📸 创建快照</button>
+      <span class="muted">对比：</span>
+      <select id="snapFrom" style="max-width:220px">${opts}</select>
+      <span class="muted">→</span>
+      <select id="snapTo" style="max-width:220px">${opts}</select>
+      <button type="button" class="btn small" onclick="runSnapshotDiff('${id}')">对比</button>
+      <span style="flex:1"></span>
+      <span class="muted">共 ${items.length} 份（每项目保留最近 20 份）</span>
+    </div>
+    ${items.length ? `<div class="muted" style="margin-bottom:8px">已存快照：${items.map((s) => `<span class="tag idle" style="margin-right:6px">${esc(s.label)} · ${esc(fmtTime(s.created_at))} <a class="link" style="cursor:pointer" title="删除该快照" onclick="deleteSnapshot('${id}', ${s.id})">✕</a></span>`).join('')}</div>` : '<div class="muted" style="margin-bottom:8px">尚无快照——创建第一份后即可对比任意两个时点的资产变化。</div>'}
+    <div id="snapResult"></div>`;
+  // 默认旧时点选最早一份、新时点选最新一份
+  if (items.length >= 2) {
+    const from = $('#snapFrom'), to = $('#snapTo');
+    if (from && to) { from.selectedIndex = items.length - 1; to.selectedIndex = 0; }
+  }
+}
+
+/* createSnapshot 创建快照（可选标签），成功后刷新面板。 */
+async function createSnapshot(id) {
+  const label = prompt('快照标签（可选，如：v1 / 扫描后 / 月度基线）', '') || '';
+  try {
+    await api(`/api/projects/${id}/snapshots`, { method: 'POST', body: JSON.stringify({ label }) });
+    toast('快照已创建');
+    await loadSnapshots(id);
+  } catch (e) { toast('创建失败: ' + e.message, true); }
+}
+
+/* deleteSnapshot 删除单份快照（二次确认）。 */
+async function deleteSnapshot(id, sid) {
+  if (!confirm('确认删除该快照？')) return;
+  try {
+    await api(`/api/projects/${id}/snapshots/${sid}`, { method: 'DELETE' });
+    toast('快照已删除');
+    await loadSnapshots(id);
+  } catch (e) { toast('删除失败: ' + e.message, true); }
+}
+
+/* runSnapshotDiff 对比两个时点并渲染 新增/下线/变更 三区块结果。 */
+async function runSnapshotDiff(id) {
+  const from = $('#snapFrom'), to = $('#snapTo');
+  if (!from || !to || !from.value || !to.value) { toast('需要两份快照才能对比'); return; }
+  if (from.value === to.value) { toast('两个时点不能相同'); return; }
+  const out = $('#snapResult');
+  if (out) out.innerHTML = '<div class="muted">对比中…</div>';
+  let res;
+  try {
+    res = await api(`/api/projects/${id}/snapshots/diff?from=${from.value}&to=${to.value}`);
+  } catch (e) {
+    if (out) out.innerHTML = `<div class="empty">对比失败: ${esc(e.message)}</div>`;
+    return;
+  }
+  const cols = ['根域', '域名', 'IP', '端口', '服务', '标题', '状态码'];
+  const rowHtml = (a) => `<tr><td>${esc(a.root || '-')}</td><td>${esc(a.host || a.ip || '-')}</td><td class="mono">${esc(a.ip || '-')}</td><td>${a.port || 0}</td><td>${esc(a.service || '-')}</td><td class="wrap">${esc(a.title || '-')}</td><td>${a.status_code || ''}</td></tr>`;
+  const chRow = (c) => `<tr><td>${esc(c.to.root || '-')}</td><td>${esc(c.to.host || c.to.ip || '-')}</td><td class="mono">${esc(c.to.ip || '-')}</td><td>${c.to.port || 0}</td><td>${esc(c.to.service || '-')}</td><td class="wrap">${esc(c.from.title || '-')} → ${esc(c.to.title || '-')}</td><td>${c.from.status_code || ''} → ${c.to.status_code || ''}</td></tr>`;
+  const block = (title, n, rows) => `
+    <h4 style="margin:10px 0 6px">${title}（${n}）</h4>
+    ${n ? `<div class="panel" style="padding:0;max-height:320px;overflow:auto"><table><tr>${cols.map((c) => '<th>' + c + '</th>').join('')}</tr>${rows}</table></div>` : '<div class="muted">无</div>'}`;
+  out.innerHTML = `
+    <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <b>对比结果</b>
+      <span class="muted">${esc(res.from && res.from.label || '')} → ${esc(res.to && res.to.label || '')}</span>
+      <button type="button" class="btn small" onclick="window.open('/api/projects/${id}/snapshots/diff/export?from=${from.value}&to=${to.value}')">导出 Excel</button>
+    </div>
+    ${block('🟢 新增', (res.added || []).length, (res.added || []).map(rowHtml).join(''))}
+    ${block('🔴 下线', (res.removed || []).length, (res.removed || []).map(rowHtml).join(''))}
+    ${block('🟡 变更', (res.changed || []).length, (res.changed || []).map(chRow).join(''))}`;
 }

@@ -3,6 +3,7 @@
 package web
 
 import (
+	"sync"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -150,19 +151,44 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 		} else {
 			a.Root = importRootFor(a.Host, p.TargetsRaw)
 		}
-		if a.Host != "" && a.IP == "" && ctx.Err() == nil {
-			if addrs, err := resolver.LookupIPAddr(ctx, a.Host); err == nil {
-				seen := map[string]bool{}
-				for _, ad := range addrs {
-					ip := ad.IP.String()
-					if !seen[ip] {
-						seen[ip] = true
-						ipsByHost[a.Host] = append(ipsByHost[a.Host], ip)
+		assets = append(assets, a)
+	}
+	// v6.16.0: concurrent DNS completion (8 workers) - the first loop resolved
+	// serially, a slow resolver starved the 10s budget for large imports.
+	hosts := make([]string, 0, len(assets))
+	for i := range assets {
+		if assets[i].Host != "" && assets[i].IP == "" {
+			hosts = append(hosts, assets[i].Host)
+		}
+	}
+	if len(hosts) > 0 && ctx.Err() == nil {
+		var mu sync.Mutex
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for _, h := range hosts {
+			if ctx.Err() != nil {
+				break
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(h string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if addrs, err := resolver.LookupIPAddr(ctx, h); err == nil {
+					seen := map[string]bool{}
+					for _, ad := range addrs {
+						ip := ad.IP.String()
+						if !seen[ip] {
+							seen[ip] = true
+							mu.Lock()
+							ipsByHost[h] = append(ipsByHost[h], ip)
+							mu.Unlock()
+						}
 					}
 				}
-			}
+			}(h)
 		}
-		assets = append(assets, a)
+		wg.Wait()
 	}
 	if parsed == 0 {
 		writeErr(w, 400, "全部内容都无法识别为域名 / IP / URL")
@@ -175,7 +201,7 @@ func (s *Server) handleImportAssets(w http.ResponseWriter, r *http.Request) {
 	seenEntry := map[string]bool{}
 	for i := range assets {
 		a := &assets[i]
-		if a.Host != "" && hostIPsAllWildcard(a.Host, a.Root, ipsByHost[a.Host], resolver, wcCache) {
+		if a.Host != "" && hostIPsAllWildcard(a.Host, a.Root, ipsByHost[a.Host], resolver, wcCache, r.Context()) {
 			wildcard++
 			continue
 		}

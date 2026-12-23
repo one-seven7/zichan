@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strconv"
 	"context"
 	"fmt"
 	"sync"
@@ -94,7 +95,7 @@ func (s *Scheduler) tickOnce() {
 	}
 	now := time.Now()
 	for _, p := range projects {
-		if p.IntervalMin <= 0 || p.Status == "running" {
+		if p.Status == "running" || (p.IntervalMin <= 0 && p.CronSpec == "") {
 			continue
 		}
 		s.mu.Lock()
@@ -109,8 +110,21 @@ func (s *Scheduler) tickOnce() {
 		s.mu.Lock()
 		s.running[p.ID] = true
 		s.mu.Unlock()
-		logLine(p.Name, fmt.Sprintf("定时监控触发（间隔 %d 分钟），开始重扫", p.IntervalMin))
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		if p.CronSpec != "" {
+			logLine(p.Name, "计划任务触发（cron "+p.CronSpec+"），开始重扫")
+		} else {
+			logLine(p.Name, fmt.Sprintf("定时监控触发（间隔 %d 分钟），开始重扫", p.IntervalMin))
+		}
+		// v6.16.0: scheduled-scan timeout is settings-configurable
+		// (scheduled_timeout_min, default 30, clamped to [5, 1200]) - previously a
+		// hard 30-min cap failed legitimate long scans every interval.
+		timeoutMin := 30
+		if v, _ := s.Pipeline.Store.GetSetting("scheduled_timeout_min"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 5 && n <= 1200 {
+				timeoutMin = n
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMin)*time.Minute)
 		// v6.6.1：把取消句柄注册进共享注册表——此前 scheduler 自建 ctx 从不注册，
 		// stop 端点对定时扫描无效，还会盲改项目状态造成双扫描互踩。
 		h := s.Pipeline.Cancels.Store(p.ID, cancel)
@@ -133,6 +147,13 @@ func (s *Scheduler) tickOnce() {
 
 // due 判断项目是否到达重扫时间。
 func due(p *model.Project, now time.Time) bool {
+	// v6.17.0: cron 计划任务优先于 interval；同一分钟内不重复触发
+	// （上轮扫描结束于本分钟内时跳过，由 tickOnce 的 running 门与
+	// ListDueProjects 的 now-1min 粗筛共同保证）。
+	if p.CronSpec != "" {
+		return MatchCron(p.CronSpec, now) &&
+			(p.LastScanAt == nil || now.Sub(*p.LastScanAt) >= time.Minute)
+	}
 	if p.LastScanAt == nil {
 		return true // 从未扫描过的项目立即执行一次
 	}

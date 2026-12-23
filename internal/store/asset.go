@@ -361,9 +361,15 @@ func dedupAppend[T comparable](list []T, v T) []T {
 
 // ListHostAssets 按域名聚合列出项目资产：同一 Host 的所有 (IP, 端口, 服务) 合并为一行。
 // root / q 过滤语义与 ListAssets 一致；onlyActive 排除已下线；排序与 ListAssets 相同（最后在线优先）。
-// 返回聚合行 + 未聚合资产总数（口径与列表页一致）。
+// 返回聚合行 + 聚合行总数（口径与列表页一致）。
+// v6.16.0：limit/offset 现在作用于**聚合后的分组**——原先作用于原始资产行，
+// 同一 Host 的行跨 500 条边界时会出现在两页里（每页行数不足且互相重复）。
+// 实现上先在无 offset 的大窗口（≤20000 行）内完成聚合，再对分组切片做窗口。
+// 注意：匹配行超过 20000 时窗口外的组不参与聚合，total 为近似值（v6.16.1 注明）。
 func (s *Store) ListHostAssets(projectID, root, q, tag string, onlyActive bool, limit, offset int) ([]*HostAsset, int, error) {
-	assets, total, err := s.ListAssets(projectID, root, q, tag, onlyActive, limit, offset)
+	// 聚合窗口：不分页地取全部匹配行（上限 20000 行防失控）。
+	window := 20000
+	assets, _, err := s.ListAssets(projectID, root, q, tag, onlyActive, window, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -386,10 +392,28 @@ func (s *Store) ListHostAssets(projectID, root, q, tag string, onlyActive bool, 
 			order = append(order, key)
 		} else {
 			// 聚合行主记录取「信息最丰富」的一条：优先保留有标题/状态码的行。
+			// v6.16.0 rev2：替换主记录时不得让组内最早 FirstSeenAt 回退——
+			// 下方的逐成员 min-check 无法恢复"已处理成员"的更早值（替换发生在
+			// 成员之间）。早先一版在此处对 newer-first_seen 成员直接替换+continue，
+			// 导致其 IP/端口/标题聚合被整段跳过（回归，已撤销该写法）。
 			if (g.Title == "" && a.Title != "") || (g.StatusCode == 0 && a.StatusCode != 0) ||
 				(g.Scheme == "" && a.Scheme != "") {
 				saved := *g      // 复制聚合组（保留已收集的 IP/端口/服务列表）
 				saved.Asset = *a // 用信息更丰富的一条作为主展示记录
+				if g.FirstSeenAt.Before(a.FirstSeenAt) {
+					saved.FirstSeenAt = g.FirstSeenAt // 保留组内已累积的最早 first_seen
+				}
+				// v6.16.0: sibling-field preservation - replacement must not regress
+				// aggregated extremes/flags (same class as the FirstSeenAt fix).
+				if g.LastSeenAt.After(a.LastSeenAt) {
+					saved.LastSeenAt = g.LastSeenAt // keep the group's latest last_seen
+				}
+				if g.CDN {
+					saved.CDN = true // any CDN member marks the whole group
+				}
+				if a.LastChangeType == "" && g.LastChangeType != "" {
+					saved.LastChangeType = g.LastChangeType // don't wipe a recorded change flag
+				}
 				*g = saved
 			}
 		}
@@ -462,7 +486,18 @@ func (s *Store) ListHostAssets(projectID, root, q, tag string, onlyActive bool, 
 		sort.Ints(g.Ports)
 		out = append(out, g)
 	}
-	return out, total, nil
+	// v6.16.0：窗口作用于聚合分组（原实现对原始行分页导致跨页重复）。
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(out) {
+		return []*HostAsset{}, len(out), nil
+	}
+	end := len(out)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	return out[offset:end], len(out), nil
 }
 
 // ImportDomains 批量导入用户手工收集的域名 / IP 资产（如从其他工具、测绘平台导出的结果）。
@@ -772,7 +807,7 @@ func (s *Store) ListAssetTags(projectID string) ([]string, error) {
 }
 // ListAssetsByIcon 按favicon hash 过滤项目资产（v6.10.0 同图标聚类）。
 // extra 以 JSON 存储，用 LIKE 匹配 favicon 键值；返回明细行（域名聚合前端处理）。
-func (s *Store) ListAssetsByIcon(projectID, iconHash string, limit int) ([]*model.Asset, int, error) {
+func (s *Store) ListAssetsByIcon(projectID, iconHash string, limit, offset int) ([]*model.Asset, int, error) {
 	if iconHash == "" {
 		return nil, 0, ErrNotFound
 	}
@@ -785,8 +820,12 @@ func (s *Store) ListAssetsByIcon(projectID, iconHash string, limit int) ([]*mode
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.db.Query(`SELECT `+assetCols+` FROM assets WHERE project_id=? AND extra LIKE ? ORDER BY host, port LIMIT ?`,
-		projectID, pattern, limit)
+	if offset < 0 {
+		offset = 0
+	}
+	// v6.16.0: honor offset so the frontend pager works in icon-filter mode too.
+	rows, err := s.db.Query(`SELECT `+assetCols+` FROM assets WHERE project_id=? AND extra LIKE ? ORDER BY host, port LIMIT ? OFFSET ?`,
+		projectID, pattern, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}

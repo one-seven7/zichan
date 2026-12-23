@@ -79,8 +79,17 @@ func IsWebPort(port int) bool { return webProbePorts[port] }
 
 // probeHTTPOnce 单次 HTTP 探测（跟随跳转），返回 (标题, 服务端, 状态码, body hash)。
 // v6.10.0：响应体一次性读取（≤128KB），标题与内容 hash 共用一份数据。
-func probeHTTPOnce(client *http.Client, url string) (string, string, int, string) {
-	resp, err := client.Get(url)
+// v6.16.0 fix: request now carries the per-probe ctx deadline - client.Get built a
+// context.Background() request so the intended 6-8s per-endpoint bound never applied
+// (effective 30s client.Timeout x2 scheme tries); firewalled endpoints slowed
+// bulk import probing ~8x.
+func probeHTTPOnce(ctx context.Context, client *http.Client, url string) (string, string, int, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", "", 0, ""
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; zichan/1.0)")
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", 0, ""
 	}
@@ -152,7 +161,7 @@ func ProbeHTTPEndpoint(ctx context.Context, host, ip string, port int, timeout t
 			return nil
 		default:
 		}
-		title, server, code, bodyHash := probeHTTPOnce(client, t.url)
+		title, server, code, bodyHash := probeHTTPOnce(cctx, client, t.url)
 		if code == 0 {
 			continue
 		}

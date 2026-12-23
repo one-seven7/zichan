@@ -416,6 +416,14 @@ func (s *Store) InsertEventsBatch(events []*model.AssetEvent) error {
 }
 
 // HasRecentEvent 项目内 withinDays 天内是否已存在同类型同资产键事件（v6.9.0 告警去重）。
+// HasRecentEventWithin 分钟级变体（v6.17.0 事件抖动降噪用）。
+func (s *Store) HasRecentEventWithin(projectID, eventType, assetKey string, within time.Duration) bool {
+	var cnt int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM asset_events WHERE project_id=? AND type=? AND asset_key=? AND created_at>=?`,
+		projectID, eventType, assetKey, fmtTime(time.Now().Add(-within))).Scan(&cnt)
+	return cnt > 0
+}
+
 func (s *Store) HasRecentEvent(projectID, eventType, assetKey string, withinDays int) bool {
 	var cnt int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM asset_events WHERE project_id=? AND type=? AND asset_key=? AND created_at>=?`,

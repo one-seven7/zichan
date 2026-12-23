@@ -181,9 +181,16 @@ func (h *HTTPProbeCollector) runBuiltIn(ctx context.Context, proj *model.Project
 		go func(pr Probe) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if a := probeOne(ctx, client, fc, pr, proj.ID, tgt.Root, opt, jsHosts); a != nil {
+			if a, cands := probeOne(ctx, client, fc, pr, proj.ID, tgt.Root, opt); a != nil || len(cands) > 0 {
 				mu.Lock()
-				assets = append(assets, a)
+				if a != nil {
+					assets = append(assets, a)
+				}
+				// v6.16.0 修复：jsHosts 此前由各 goroutine 直接写（无锁），
+				// 并发下触发 runtime fatal "concurrent map writes"——现统一并入锁内。
+				for _, h := range cands {
+					jsHosts[h] = true
+				}
 				mu.Unlock()
 			}
 		}(p)
@@ -208,16 +215,18 @@ func setKeysCollect(m map[string]bool) []string {
 
 // probeOne 探测单个端点，失败返回 nil。v6.7.0：响应体读一次（≤128KB），同一次
 // 数据上派生 标题/技术栈/JS 域名候选；favicon 另发一次 /favicon.ico 短请求。
-func probeOne(ctx context.Context, client, fc *http.Client, pr Probe, projID, root string, opt Options, jsAcc map[string]bool) *model.Asset {
+// v6.16.0：返回值改为 (asset, jsCandidates)——JS 候选由调用方在锁内并入共享 map，
+// 修复多 goroutine 并发写同一 map 的 runtime fatal（concurrent map writes）。
+func probeOne(ctx context.Context, client, fc *http.Client, pr Probe, projID, root string, opt Options) (*model.Asset, []string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.URL(), nil)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; zichan/1.0)")
 	req.Header.Set("Accept", "*/*")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer resp.Body.Close()
 	var reader io.Reader = resp.Body
@@ -252,11 +261,8 @@ func probeOne(ctx context.Context, client, fc *http.Client, pr Probe, projID, ro
 	if hash := FaviconHash(ctx, fc, pr.Scheme, displayHostCollect(pr), portSuffixCollect(pr.Port)); hash != "" {
 		a.Extra = AppendExtra(a.Extra, "favicon", hash)
 	}
-	// JS/链接中的同根域候选（子域发现的新来源）。
-	for _, h := range ExtractHostsFromHTML(body, root) {
-		jsAcc[h] = true
-	}
-	return a
+	// JS/链接中的同根域候选（子域发现的新来源）——返回给调用方锁内合并。
+	return a, ExtractHostsFromHTML(body, root)
 }
 
 // displayHostCollect 探测端点的展示主机。
@@ -429,11 +435,17 @@ func (h *HTTPProbeCollector) runExternal(ctx context.Context, path string, proj 
 		}
 		pr, ok := urlMap[hx.URL]
 		if !ok {
-			for u, cand := range urlMap { // httpx 可能规范化 URL，宽松匹配
-				if strings.HasPrefix(hx.URL, u) {
-					pr, ok = cand, true
-					break
+			// v6.16.0 fix: longest-prefix match - random map iteration broke ties
+			// arbitrarily and could attribute the row to the wrong probe
+			// (http://host:80 vs http://host:8080 both prefix-match).
+			best := ""
+			for u := range urlMap {
+				if strings.HasPrefix(hx.URL, u) && len(u) > len(best) {
+					best = u
 				}
+			}
+			if best != "" {
+				pr, ok = urlMap[best], true
 			}
 		}
 		if !ok {

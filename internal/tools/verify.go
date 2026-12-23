@@ -271,7 +271,7 @@ func checkCensys(ctx context.Context, vals map[string]string) (bool, string, err
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，API ID / Secret 无效", code), nil
 	}
-	if cr.Status == "ok" {
+	if cr.Code == 200 {
 		return true, fmt.Sprintf("验证通过（查询返回 %d 条，免费账户每月有限额）", cr.Result.Total), nil
 	}
 	return false, "Censys 错误: " + orDefault(cr.Error, cr.Status), nil
@@ -351,20 +351,20 @@ func checkChinaz(ctx context.Context, vals map[string]string) (bool, string, err
 		return false, "", err
 	}
 	var cr struct {
-		StateCode    int    `json:"StateCode"`
-		Status       string `json:"Status"`
-		ErrorMessage string `json:"ErrorMessage"`
+		StateCode int    `json:"StateCode"`
+		Reason    string `json:"Reason"`
 	}
 	if err := json.Unmarshal(body, &cr); err != nil {
 		return false, "响应不是合法 JSON（网关/网络异常）", nil
 	}
-	if cr.StateCode == 0 {
+	// v6.16.0 fix: chinaz apidata success is StateCode 1 (0 is not success).
+	if cr.StateCode == 1 {
 		return true, "验证通过", nil
 	}
 	if code == 401 || code == 403 {
 		return false, fmt.Sprintf("HTTP %d，key 无效", code), nil
 	}
-	return false, "chinaz 错误: " + orDefault(cr.ErrorMessage, cr.Status), nil
+	return false, "chinaz 错误: " + cr.Reason, nil
 }
 
 // checkIntelX IntelX：GET /account/balance（最省资源的账户校验）。

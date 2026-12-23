@@ -18,6 +18,7 @@ var schema = []string{
 		targets_raw  TEXT DEFAULT '',
 		sources_json TEXT DEFAULT '[]',
 		interval_min INTEGER DEFAULT 0,
+		cron_spec    TEXT DEFAULT '',
 		status       TEXT DEFAULT 'idle',
 		last_scan_at TEXT,
 		created_at   TEXT NOT NULL,
@@ -65,6 +66,13 @@ var schema = []string{
 		stage       TEXT DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_runs_project ON scan_runs(project_id)`,
+	`CREATE TABLE IF NOT EXISTS asset_snapshots (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id TEXT NOT NULL,
+		label      TEXT DEFAULT '',
+		payload    TEXT DEFAULT '',
+		created_at TEXT NOT NULL
+	)`,
 	`CREATE TABLE IF NOT EXISTS asset_events (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
 		project_id TEXT NOT NULL,
@@ -105,6 +113,7 @@ var columnMigrations = []struct {
 	column string
 	ddl    string
 }{
+	{"projects", "cron_spec", `ALTER TABLE projects ADD COLUMN cron_spec TEXT DEFAULT ''`},
 	{"assets", "last_change_type", `ALTER TABLE assets ADD COLUMN last_change_type TEXT DEFAULT ''`},
 	{"asset_events", "host", `ALTER TABLE asset_events ADD COLUMN host TEXT DEFAULT ''`},
 	{"asset_events", "ip", `ALTER TABLE asset_events ADD COLUMN ip TEXT DEFAULT ''`},
@@ -128,6 +137,10 @@ var columnMigrations = []struct {
 // 旧库升级路径中 tags 等列由迁移补齐，若索引先于加列执行会报 no such column（P34）。
 var postSchema = []string{
 	`CREATE INDEX IF NOT EXISTS idx_assets_tags ON assets(project_id, tags)`,
+	// v6.16.0: hot-path indexes - ListAssets sorts by last_seen_at on every page,
+	// HasRecentEvent scans the project's event window once per qualifying asset.
+	`CREATE INDEX IF NOT EXISTS idx_assets_proj_active ON assets(project_id, removed_at, last_seen_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_events_proj_key ON asset_events(project_id, type, asset_key)`,
 }
 
 // Store 封装数据库连接与所有持久化操作。

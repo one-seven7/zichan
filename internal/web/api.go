@@ -22,6 +22,7 @@ type projPayload struct {
 	Targets     []string `json:"targets"`
 	Sources     []string `json:"sources"`
 	IntervalMin int      `json:"interval_min"`
+	CronSpec    string   `json:"cron_spec"` // v6.17.0 cron 计划任务（5 段式，空=按间隔）
 }
 
 // handleDashboard GET /api/dashboard
@@ -85,6 +86,7 @@ func (s *Server) buildProject(p *projPayload, existID string) (*model.Project, i
 		TargetsRaw:  strings.Join(targets, "\n"),
 		SourcesJSON: marshalSources(p.Sources),
 		IntervalMin: p.IntervalMin,
+		CronSpec:    strings.TrimSpace(p.CronSpec),
 	}, 0, nil
 }
 
@@ -114,7 +116,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Name, p.Remark = np.Name, np.Remark
-	p.TargetsRaw, p.SourcesJSON, p.IntervalMin = np.TargetsRaw, np.SourcesJSON, np.IntervalMin
+	p.TargetsRaw, p.SourcesJSON, p.IntervalMin, p.CronSpec = np.TargetsRaw, np.SourcesJSON, np.IntervalMin, np.CronSpec
 	if err := s.Store.UpdateProject(p); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -161,7 +163,12 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		defer s.Pipeline.Cancels.Delete(p.ID, h)
 		defer cancel()
 		if _, err := s.Pipeline.Scan(ctx, p); err != nil {
-			engine.LogRequest("SCAN", p.Name, 500)
+			// v6.17.0: a user-initiated stop cancels ctx - that is not a 500.
+			code := 500
+			if errors.Is(err, context.Canceled) {
+				code = 499
+			}
+			engine.LogRequest("SCAN", p.Name, code)
 		}
 	}()
 	writeJSON(w, 202, map[string]string{"status": "started"})
@@ -190,7 +197,11 @@ func (s *Server) handleScanAll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if _, err := s.Pipeline.Scan(ctx, proj); err != nil {
-				engine.LogRequest("SCAN", proj.Name, 500)
+				code := 500
+				if errors.Is(err, context.Canceled) {
+					code = 499
+				}
+				engine.LogRequest("SCAN", proj.Name, code)
 			}
 		}(p.ID, cancel, h)
 		started++
@@ -224,6 +235,7 @@ func (s *Server) handleStopScan(w http.ResponseWriter, r *http.Request) {
 // handleListRuns GET /api/projects/{id}/runs
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	limit := atoi(r.URL.Query().Get("limit"), 50)
+	if limit > 1000 { limit = 1000 } // v6.16.0: bounded to avoid whole-table materialization
 	runs, err := s.Store.ListRuns(pathID(r), limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())

@@ -39,7 +39,7 @@ type hunterResp struct {
 // hunterRecord 单条 Hunter 记录。
 type hunterRecord struct {
 	IP        string `json:"ip"`
-	Realm     string `json:"realm"` // 域名
+	Domain    string `json:"domain"` // 域名（v6.16.0 fix: openApi arr[] carries "domain"; "realm" does not exist)
 	Port      int    `json:"port"`
 	URL       string `json:"url"`
 	Protocol  string `json:"protocol"`
@@ -101,7 +101,12 @@ func (h *HunterCollector) search(ctx context.Context, query string, pages, pageS
 		if err != nil {
 			return assets, err
 		}
-		var hr hunterResp
+		// v6.16.0 fix: check status before decoding - proxy/CDN/WAF HTML error
+	// pages decoded as JSON produced misleading parse errors.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s API HTTP %d", "Hunter", resp.StatusCode)
+	}
+	var hr hunterResp
 		decodeErr := json.NewDecoder(resp.Body).Decode(&hr)
 		resp.Body.Close()
 		if decodeErr != nil {
@@ -111,7 +116,7 @@ func (h *HunterCollector) search(ctx context.Context, query string, pages, pageS
 			return assets, fmt.Errorf("Hunter 错误: %s", hr.Message)
 		}
 		for _, r := range hr.Data.Arr {
-			host := r.Realm
+			host := r.Domain
 			if host == "" {
 				host = r.IP
 			}

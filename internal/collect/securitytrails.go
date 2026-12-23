@@ -35,7 +35,10 @@ func (s *SecurityTrailsCollector) Collect(ctx context.Context, proj *model.Proje
 		return nil, nil
 	}
 	u := securitytrailsAPI + "/domain/" + urlEscapeCollect(tgt.Root) + "/subdomains"
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("APIKEY", s.Key)
 	req.Header.Set("Accept", "application/json")
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -79,7 +82,10 @@ func (s *SecurityTrailsCollector) HistoryIPs(ctx context.Context, root string) [
 		return nil
 	}
 	u := securitytrailsAPI + "/history/dns/" + urlEscapeCollect(root) + "/a"
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
 	req.Header.Set("APIKEY", s.Key)
 	req.Header.Set("Accept", "application/json")
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -94,7 +100,12 @@ func (s *SecurityTrailsCollector) HistoryIPs(ctx context.Context, root string) [
 	}
 	var hr struct {
 		Records []struct {
-			Values []string `json:"values"`
+			// v6.16.0 fix: history A-record values are objects {"ip": "..."} - the old
+			// []string unmarshal errored on every response and HistoryIPs silently
+			// returned nil since launch.
+			Values []struct {
+				IP string `json:"ip"`
+			} `json:"values"`
 		} `json:"records"`
 	}
 	if json.Unmarshal(body, &hr) != nil {
@@ -103,7 +114,8 @@ func (s *SecurityTrailsCollector) HistoryIPs(ctx context.Context, root string) [
 	seen := map[string]bool{}
 	var out []string
 	for _, r := range hr.Records {
-		for _, ip := range r.Values {
+		for _, v := range r.Values {
+			ip := v.IP
 			if ip != "" && !seen[ip] {
 				seen[ip] = true
 				out = append(out, ip)

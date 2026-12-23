@@ -168,6 +168,12 @@ func (p *Pipeline) filterQuotaSources(proj *model.Project, enabled []string) []s
 	now := fmtTimeInt(time.Now().Unix())
 	for _, src := range enabled {
 		if src == collect.SrcVirusTotal || src == collect.SrcSecurityTrails {
+			// v6.16.0 fix: only consume the 24h quota slot when an API key is
+			// configured - previously the timestamp was written even with no key,
+			// so enabling the source then adding a key left it skipped for 24h.
+			if k, _ := p.Store.GetSetting(src + "_key"); k == "" {
+				continue
+			}
 			key := "qt_cache_" + src + "_" + proj.ID
 			if v, _ := p.Store.GetSetting(key); v != "" {
 				if ts, err := strconv.ParseInt(v, 10, 64); err == nil && time.Since(time.Unix(ts, 0)) < quotaTTL {
@@ -428,6 +434,13 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 	// 产物并入本轮集合参与 diff（消除「导入资产每轮被误判下线」）。
 	if imported := p.ProbeImportAssets(ctx, proj, opt); len(imported) > 0 {
 		merge(imported)
+	}
+	// v6.16.0 fix: re-check cancellation AFTER import probing - ProbeImportAssets
+	// breaks its chunk loop on ctx.Err() and returns partial products; without this
+	// gate a stopped/timed-out scan diffed a partial set and marked unprocessed
+	// import rows offline, then FinishRun recorded the aborted round as done.
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
 	}
 	all := make([]*model.Asset, 0, len(merged))
 	for _, v := range merged {

@@ -29,9 +29,10 @@ func (c *ChinazCollector) Name() string { return SrcChinaz }
 // Result 元素字段以 Name / ContentIp 为主（不同套餐可能附加更多字段，未用到的自动忽略）。
 type chinazResp struct {
 	State      int    `json:"StateCode"`
-	Success    string `json:"Status"`
+	// v6.16.0 fix: apidata success = StateCode 1; message field is "Reason"
+	// (Status/ErrorMessage never existed - errors printed as empty strings).
+	Reason     string `json:"Reason"`
 	TotalCount int    `json:"TotalCount"`
-	ErrMsg     string `json:"ErrorMessage"`
 	Result     []struct {
 		Name     string `json:"Name"`
 		ContentIp string `json:"ContentIp"`
@@ -71,11 +72,8 @@ func (c *ChinazCollector) Collect(ctx context.Context, proj *model.Project, tgt 
 		opt.Logf("[chinaz] 响应解析失败（请检查 key/套餐）: %s", truncStr(string(raw), 120))
 		return nil, fmt.Errorf("解析 chinaz 响应失败: %w", err)
 	}
-	if cr.State != 0 {
-		msg := cr.ErrMsg
-		if msg == "" {
-			msg = cr.Success
-		}
+	if cr.State != 1 {
+		msg := cr.Reason
 		opt.Logf("[chinaz] API 返回错误: %s", msg)
 		return nil, nil
 	}

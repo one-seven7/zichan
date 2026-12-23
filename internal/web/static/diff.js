@@ -15,6 +15,7 @@ async function viewDiff() {
   const ids = projects.map((p) => p.id);
   diffState.sel = (diffState.sel || []).filter((id) => ids.includes(id));
   const matrix = diffState.sel.length >= 2 ? await loadDiffMatrix() : null;
+  if (seq !== renderSeq) return; // v6.16.0 fix: second await also re-checks seq
   app.innerHTML = `
   <h2>项目对比</h2>
   <div class="panel">
@@ -41,7 +42,7 @@ function toggleDiffProject(id) {
     diffState.sel.push(id);
   }
   diffState.sel = diffState.sel.slice();
-  viewDiff();
+  viewDiff().catch((e) => toast('加载失败: ' + e.message, true));
 }
 
 async function loadDiffMatrix() {
@@ -52,7 +53,7 @@ async function loadDiffMatrix() {
 
 async function reloadDiff() {
   diffState.host = $('#diffHost') ? $('#diffHost').value.trim() : '';
-  viewDiff();
+  viewDiff().catch((e) => toast('加载失败: ' + e.message, true));
 }
 
 /* renderDiffTable 渲染域名存在矩阵表：每个项目一列（✓ 绿 / ✗ 红），行首域名。 */

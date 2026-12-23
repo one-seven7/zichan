@@ -19,7 +19,9 @@ function exportMenu(id, name) {
 }
 
 async function viewProjects() {
+  const seq = renderSeq; // v6.16.0 fix: stale slow response must not overwrite a newer view
   const list = await api('/api/projects');
+  if (seq !== renderSeq) return;
   app.innerHTML = `
   <div class="toolbar"><h2 style="margin:0">项目</h2><span class="muted">${list.length} 个</span>
     <span style="flex:1"></span>
@@ -30,7 +32,7 @@ async function viewProjects() {
     ${list.map((p) => `<tr>
       <td><span class="link" onclick="viewProjectDetail('${p.id}')">${esc(p.name)}</span><div class="muted" style="font-size:12px">${esc(p.remark)}</div></td>
       <td class="wrap mono" style="max-width:260px;white-space:normal">${esc(p.targets_raw)}</td>
-      <td>${p.interval_min ? p.interval_min + ' 分' : '-'}</td>
+      <td>${p.interval_min ? p.interval_min + ' 分' : (p.cron_spec ? 'cron' : '-')}</td>
       <td>${statusTag(p.status)}</td>
       <td class="muted">${fmtTime(p.last_scan_at)}</td>
       <td>
@@ -52,7 +54,7 @@ async function getProjectCached(id) {
 
 async function showProjectForm(id) {
   projectsCache = [];
-  const p = id ? await getProjectCached(id) : { name: '', remark: '', targets_raw: '', interval_min: 0, sources_json: '[]' };
+  const p = id ? await getProjectCached(id) : { name: '', remark: '', targets_raw: '', interval_min: 0, cron_spec: '', sources_json: '[]' };
   let sources = [];
   try { sources = JSON.parse(p.sources_json || '[]'); } catch {}
   if (!sources.length && !id) sources = ['subfinder', 'crtsh', 'dnsbrute', 'resolve', 'portscan', 'httpx'];
@@ -77,6 +79,8 @@ async function showProjectForm(id) {
         </div>${srcHint}</div>
         <div class="field"><label>定时重扫间隔（分钟，0 = 不自动）</label>
           <input name="interval_min" type="number" min="0" value="${p.interval_min || 0}"></div>
+        <div class="field"><label>Cron 计划任务（5 段式如 “0 8 * * 1-5”，空 = 按间隔，非空时优先）</label>
+          <input name="cron_spec" type="text" value="${esc(p.cron_spec || '')}" placeholder="0 8 * * 1-5"></div>
         <div class="actions"><button type="button" class="btn" onclick="closeModal()">取消</button>
           <button type="submit" class="btn primary">保存</button></div>
       </form>
@@ -163,6 +167,7 @@ async function saveProject(ev, id) {
     targets: f.targets.value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean),
     sources: [...f.querySelectorAll('input[name=src]:checked')].map((i) => i.value),
     interval_min: parseInt(f.interval_min.value || '0', 10) || 0,
+    cron_spec: f.cron_spec.value.trim(),
   };
   try {
     if (id) await api('/api/projects/' + id, { method: 'PUT', body: JSON.stringify(body) });

@@ -49,6 +49,8 @@ type censysResp struct {
 						HTML    struct {
 							Title string `json:"title"`
 						} `json:"html"`
+						// v6.16.0: real flat field per Censys v2 (nested html.title stays as fallback).
+						HTMLTitle string `json:"html_title"`
 						StatusCode int `json:"status_code"`
 					} `json:"response"`
 				} `json:"http"`
@@ -100,11 +102,19 @@ func (c *CensysCollector) search(ctx context.Context, query string, limit int) (
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// v6.16.0 fix: check status before decoding - proxy/CDN/WAF HTML error
+	// pages decoded as JSON produced misleading parse errors.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s API HTTP %d", "Censys", resp.StatusCode)
+	}
 	var cr censysResp
 	if err := json.NewDecoder(resp.Body).Decode(&cr); err != nil {
 		return nil, fmt.Errorf("解析 Censys 响应失败: %w", err)
 	}
-	if cr.Status != "ok" {
+	// v6.16.0 fix: Censys v2 success envelope is {"code":200,"status":"OK"} (uppercase).
+	// The old lowercase "ok" comparison failed on EVERY successful response, making
+	// the whole source return zero assets. Check the numeric code instead.
+	if cr.Code != 200 {
 		if cr.Error == "" {
 			cr.Error = cr.Status
 		}
@@ -129,7 +139,10 @@ func (c *CensysCollector) search(ctx context.Context, query string, limit int) (
 			} else if a.Service == "" {
 				a.Service = ServiceName(a.Port)
 			}
-			a.Title = svc.HTTP.Response.HTML.Title
+			a.Title = svc.HTTP.Response.HTMLTitle
+			if a.Title == "" {
+				a.Title = svc.HTTP.Response.HTML.Title
+			}
 			a.StatusCode = svc.HTTP.Response.StatusCode
 			if srv := svc.HTTP.Response.Headers["Server"]; len(srv) > 0 {
 				a.Server = srv[0]

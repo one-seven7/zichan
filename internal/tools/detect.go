@@ -33,6 +33,19 @@ var (
 	detectItems = map[string]DetectResult{}
 )
 
+// detectCall singleflight: concurrent uncached detections of the same tool share
+// one run (previously each concurrent /api/tools request spawned its own
+// verification subprocess for the same tool, identical results, pure waste).
+type detectCall struct {
+	done chan struct{}
+	res  DetectResult
+}
+
+var (
+	detectInflightMu sync.Mutex
+	detectInflight   = map[string]*detectCall{}
+)
+
 // DetectTool 检测单个工具的真实可用性（优先命中进程级缓存，含失败结论）。
 // 未知工具名返回未命中。
 func DetectTool(name string) DetectResult {
@@ -42,7 +55,26 @@ func DetectTool(name string) DetectResult {
 	if ok {
 		return cached
 	}
-	return detectUncached(name)
+	// v6.16.0: singleflight - concurrent uncached detections share one run.
+	detectInflightMu.Lock()
+	if c, ok := detectInflight[name]; ok {
+		detectInflightMu.Unlock()
+		<-c.done
+		return c.res
+	}
+	c := &detectCall{done: make(chan struct{})}
+	detectInflight[name] = c
+	detectInflightMu.Unlock()
+	// v6.16.1 fix: leader owns the close - a panic inside detectUncached would
+	// otherwise leave done unclosed and every future caller of this name would
+	// deadlock on <-c.done.
+	done := c.done
+	defer func() { close(done); delete(detectInflight, name) }()
+	c.res = detectUncached(name)
+	detectLock.Lock()
+	detectItems[name] = c.res
+	detectLock.Unlock()
+	return c.res
 }
 
 // DetectToolForce 强制绕过缓存重新探测并刷新缓存（v6.6.1：原实现检测端点也命中

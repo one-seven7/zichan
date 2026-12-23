@@ -97,7 +97,7 @@ func crtshQuery(ctx context.Context, root, logPrefix string, opt Options) []stri
 			_ = resp.Body.Close()
 			continue
 		}
-		body, err = io.ReadAll(resp.Body)
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		_ = resp.Body.Close()
 		if err != nil {
 			lastErr = err

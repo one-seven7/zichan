@@ -42,7 +42,10 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 		}
 	}
 	if tgt.IsIP {
-		ipSet[tgt.Root] = true
+		// v6.16.0 修复：必须用 tgt.Host（真实 IP）——CIDR 展开目标 Root 是网段串
+		// （如 "1.2.3.0/24"），此前把网段串当 IP 加入，解析/拨号全部必败且 IsIP
+		// 兜底失效，CIDR 目标本地扫描恒为零产出；普通 IP 目标 Host==Root 不受影响。
+		ipSet[tgt.Host] = true
 	}
 	tgt.IPs = setKeys(ipSet)
 	prog.advance("DNS 解析 "+tgt.Root, "resolve")
@@ -284,6 +287,19 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	out = append(out, httpAssets...)
 	out = append(out, cyberAssets...)
 	out = append(out, post...)
+	// 4.8 子域名接管检测（v6.17.0）：CNAME 指向已知可接管服务且返回悬空页特征
+	// → 命中写入资产 Exposure（复用高危暴露面通道：事件/台账/前端标记全链路已有）。
+	// 候选取本目标资产的去重 Host（≤120 个），10 并发，相位总预算 90s，ctx 可中断。
+	if !tgt.IsIP {
+		collect.ApplyTakeoverScan(ctx, out, opt)
+	}
+
+	// 4.9 IP 归属标注（v6.17.0）：Team Cymru 免费 ASN 服务，结果入 extra.asn
+	//（报告/详情页可展示运营商与自治域归属）。失败静默，不影响主流程。
+	if !tgt.IsIP {
+		collect.ApplyASNScan(ctx, out, opt)
+	}
+
 	// v6.7.0：TLS 证书采集（尽力而为的增强——对 TLS 端口/https 资产做一次握手，
 	// 填充 颁发者/有效期/SAN；失败静默跳过）。v6.9.0：SAN 同根域反哺子域发现——
 	// 证书里出现的候选域名当场解析，命中即产出资产（source=certsan）。

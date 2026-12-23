@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"zichan/internal/collect"
 	"zichan/internal/model"
 )
 
@@ -111,12 +112,11 @@ func parseImportEntry(token string) (model.Asset, bool) {
 	}
 	service := ""
 	if port != 0 {
-		switch aScheme {
-		case "https", "http":
-			service = aScheme
-		default:
-			service = "tcp"
-		}
+		// v6.16.0 fix: must match what scan products produce (collect.ServiceName) -
+		// scheme-based naming ("http" for 8888, "tcp" for 22) never matched the
+		// scanner's next-round rows, so diff's service-retirement rule turned every
+		// imported port row into a permanent ghost "removed".
+		service = collect.ServiceName(port)
 	}
 	return model.Asset{
 		Root:    "",
@@ -182,11 +182,19 @@ func importNonce() string {
 
 // wildcardPool 探测根域的泛解析 IP 池（解析 <随机前缀>.<root>，每个根域只探测一次并缓存；
 // 探测失败缓存空池，避免同一轮重复请求）。网络异常时返回空池 = 不过滤（宁多勿漏）。
-func wildcardPool(root string, resolver *net.Resolver, cache map[string][]string) []string {
+func wildcardPool(root string, resolver *net.Resolver, cache map[string][]string, reqCtx context.Context) []string {
 	if pool, ok := cache[root]; ok {
 		return pool
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// v6.16.0 fix: derive the per-probe deadline from the REQUEST context instead
+	// of context.Background() - previously N distinct roots x 3s serial probes
+	// bypassed the documented 10s budget entirely and kept burning DNS time after
+	// the client disconnected.
+	if err := reqCtx.Err(); err != nil {
+		cache[root] = nil
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(reqCtx, 3*time.Second)
 	defer cancel()
 	var pool []string
 	addrs, err := resolver.LookupIPAddr(ctx, "xd-"+importNonce()+"."+root)
@@ -200,11 +208,11 @@ func wildcardPool(root string, resolver *net.Resolver, cache map[string][]string
 }
 
 // hostIPsAllWildcard 判断 host 解析出的 IP 是否全部落在其根域的泛解析池中。
-func hostIPsAllWildcard(host, root string, ips []string, resolver *net.Resolver, cache map[string][]string) bool {
+func hostIPsAllWildcard(host, root string, ips []string, resolver *net.Resolver, cache map[string][]string, reqCtx context.Context) bool {
 	if root == "" || root == host || len(ips) == 0 {
 		return false
 	}
-	pool := wildcardPool(root, resolver, cache)
+	pool := wildcardPool(root, resolver, cache, reqCtx)
 	if len(pool) == 0 {
 		return false
 	}

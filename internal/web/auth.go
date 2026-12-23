@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -57,12 +58,15 @@ const firstLoginBanner = `
 type authManager struct {
 	// sign 在每个请求上并发读 secret，changePassword 会热替换 secret：
 	// 用 RWMutex 区分读写，避免 []byte 并发读写数据竞争。
-	mu        sync.RWMutex
-	store     *store.Store
-	secret    []byte    // 会话签名密钥
-	failN     int       // 连续失败计数
-	lockUntil time.Time // 锁定截止时刻（零值 = 未锁定）
-	apiToken   string    // v6.12.0 API Token 缓存（60s 刷新）
+	mu     sync.RWMutex
+	store  *store.Store
+	secret []byte // 会话签名密钥
+	// v6.16.0: per-IP failure tracking - the process-global counter let any source
+	// lock the single account (5 wrong passwords from anywhere locked the admin
+	// out, and low-rate failures kept it permanently locked).
+	fails      map[string]*ipFail
+	failsMu    sync.Mutex
+	apiToken   string // v6.12.0 API Token 缓存（60s 刷新）
 	apiTokenAt time.Time
 }
 
@@ -70,7 +74,7 @@ type authManager struct {
 // 并醒目打印到控制台（仅首次），同时临时存入 auth_pending_pass 供登录页
 // 一次性展示（成功登录后立即清除）。addr 为监听地址，用于提示信息。
 func newAuthManager(st *store.Store, addr string) (*authManager, error) {
-	a := &authManager{store: st}
+	a := &authManager{store: st, fails: make(map[string]*ipFail)}
 	secret, err := st.GetSetting(settingAuthSecret)
 	if err != nil {
 		return nil, err
@@ -132,32 +136,72 @@ func genPassword(n int) (string, error) {
 // v6.6.1 修复：bcrypt（约 60-100ms）不再持有 a.mu 写锁执行——原先所有已登录请求的
 // sign() 都要抢同一把锁的读锁，匿名洪泛 /api/auth/login 会把全部 /api/* 串行阻塞。
 // 顺序：锁内快速检查锁定态 → 锁外做 bcrypt → 锁内更新失败计数。
-func (a *authManager) verify(password string) (bool, string) {
-	a.mu.Lock()
-	if a.lockUntil.After(time.Now()) {
-		remaining := int(time.Until(a.lockUntil).Seconds()) + 1
-		a.mu.Unlock()
+// ipFail per-IP login failure state (v6.16.0: the process-global counter let
+// any source lock the single account out; per-IP keys isolate strangers).
+type ipFail struct {
+	n     int
+	until time.Time
+	last  time.Time // v6.16.0: idle-expiry timestamp
+}
+
+func (a *authManager) verify(password, ip string) (bool, string) {
+	a.failsMu.Lock()
+	if st := a.fails[ip]; st != nil && st.until.After(time.Now()) {
+		remaining := int(time.Until(st.until).Seconds()) + 1
+		a.failsMu.Unlock()
 		return false, fmt.Sprintf("失败次数过多，已锁定 %d 秒", remaining)
 	}
-	a.mu.Unlock()
+	a.failsMu.Unlock()
 	hash, err := a.store.GetSetting(settingAuthPass)
 	if err != nil || hash == "" {
 		return false, "系统尚未初始化密码，请重启程序"
 	}
 	ok := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.failsMu.Lock()
+	defer a.failsMu.Unlock()
+	st := a.fails[ip]
 	if !ok {
-		a.failN++
-		if a.failN >= maxLoginFails {
-			a.lockUntil = time.Now().Add(loginLockDur)
-			a.failN = 0
+		if st == nil {
+			st = &ipFail{}
+			a.fails[ip] = st
+		}
+		st.n++
+		st.last = time.Now()
+		if st.n >= maxLoginFails {
+			st.until = time.Now().Add(loginLockDur)
+			st.n = 0
 			return false, "密码错误次数过多，锁定 60 秒"
 		}
-		return false, fmt.Sprintf("密码错误（剩余 %d 次尝试）", maxLoginFails-a.failN)
+		// v6.16.1 fix: trim 必须在新条目初始化之后运行——原先 trim 在插入后、
+		// n++ 之前执行，刚创建的条目（n=0、until 零值）满足 idle 判定，被自己
+		// 触发的 trim 立即删除：fails 一旦超过 256 条（正是 trim 设计要扛的
+		// 分布式爆破场景），新 IP 的失败计数永远停在第一次、锁定永不生效。
+		a.trimFailsLocked()
+		return false, fmt.Sprintf("密码错误（剩余 %d 次尝试）", maxLoginFails-st.n)
 	}
-	a.failN = 0
+	delete(a.fails, ip)
 	return true, ""
+}
+
+// trimFailsLocked lazily drops stale entries (caller holds failsMu).
+// Must run after the triggering entry is initialized (n>=1 or until set) —
+// a fresh entry with n=0/zero until matches the idle predicate and would be
+// dropped by its own trim (v6.16.1 fix in verify).
+// v6.16.0: entries with 1<=n<5 previously never expired - a distributed low-rate
+// brute force could grow the map unboundedly. Entries idle > 10 minutes are
+// dropped; trim runs above 256 entries (was 1024).
+func (a *authManager) trimFailsLocked() {
+	if len(a.fails) <= 256 {
+		return
+	}
+	now := time.Now()
+	for k, st := range a.fails {
+		idle := st.n == 0 && !st.until.After(now)
+		expired := !st.last.IsZero() && now.Sub(st.last) > 10*time.Minute
+		if idle || expired {
+			delete(a.fails, k)
+		}
+	}
 }
 
 // changePassword 修改密码并轮换会话密钥（全部旧会话立即失效）。
@@ -179,9 +223,9 @@ func (a *authManager) changePassword(newPass string) error {
 	}
 	a.mu.Lock()
 	a.secret, _ = hex.DecodeString(secret)
-	// 密码已更换：清空失败计数与锁定状态，避免旧密码的尝试残留影响新密码登录。
-	a.failN = 0
-	a.lockUntil = time.Time{}
+	a.failsMu.Lock()
+	a.fails = make(map[string]*ipFail)
+	a.failsMu.Unlock()
 	a.mu.Unlock()
 	// 改密后首次密码透出键必然过时（若尚未被读取），一并清除。
 	a.clearPendingPassword()
@@ -280,6 +324,16 @@ func allowPath(p string) bool {
 // authMiddleware 登录门禁：未登录时 API 返回 401 JSON、页面 302 到 /login。
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// v6.17.0: /metrics 支持 ?token=<api_token>（Prometheus scrape 配置
+		// 惯用 URL 传参）；仅限该路径，token 错误仍按未认证处理。
+		if r.URL.Path == "/metrics" {
+			if q := r.URL.Query().Get("token"); q != "" {
+				if tok, ok := s.Auth.apiTokenCached(); ok && tok != "" && hmac.Equal([]byte(q), []byte(tok)) {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
 		if allowPath(r.URL.Path) || s.Auth == nil || s.Auth.validRequest(r) {
 			next.ServeHTTP(w, r)
 			return
@@ -315,7 +369,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
-	ok, msg := s.Auth.verify(body.Password)
+	ok, msg := s.Auth.verify(body.Password, clientIP(r))
 	if !ok {
 		writeErr(w, 401, msg)
 		return
@@ -384,7 +438,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "新密码长度需在 8~128 位之间")
 		return
 	}
-	if ok, msg := s.Auth.verify(body.Old); !ok {
+	if ok, msg := s.Auth.verify(body.Old, clientIP(r)); !ok {
 		writeErr(w, 401, "当前密码校验失败: "+msg)
 		return
 	}
@@ -394,4 +448,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, s.Auth.cookie(r))
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// clientIP extracts the host part of r.RemoteAddr (v6.16.0, per-IP lockout).
+func clientIP(r *http.Request) string {
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return h
+	}
+	return r.RemoteAddr
 }

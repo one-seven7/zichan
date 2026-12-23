@@ -6,7 +6,9 @@ package collect
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -73,6 +75,9 @@ func ApplyExposureScan(ctx context.Context, assets []*model.Asset, opt Options) 
 			ResponseHeaderTimeout: timeout,
 		},
 	}
+	// v6.17.0: settings-driven extra path dictionary (path_dict) - loaded once,
+	// probed after the builtin rules with a conservative baseline comparison.
+	dictRules := loadPathDict(opt)
 	sem := make(chan struct{}, maxInt(1, opt.HTTPConcurrency))
 	var wg sync.WaitGroup
 	for _, a := range targets {
@@ -123,6 +128,55 @@ func ApplyExposureScan(ctx context.Context, assets []*model.Asset, opt Options) 
 						if paths := fetchSwaggerPaths(ctx, client, host, a.Port, a.Scheme); len(paths) > 0 {
 							a.Extra = AppendExtra(a.Extra, "api_paths", paths)
 						}
+					}
+				}
+			}
+			// v6.17.0: probe the settings-driven dictionary after builtin rules.
+			// Baseline: one random path per asset - a dict path counts as a hit only
+			// when the baseline is 4xx/5xx and the path returns 200 (or both 200 but
+			// body length differs >20%). Conservative by design.
+			if len(dictRules) > 0 {
+				var baseSt, baseLen int
+				var baseOK bool
+				b := make([]byte, 4)
+				if _, e := rand.Read(b); e == nil {
+					bu := a.Scheme + "://" + host + ":" + strconv.Itoa(a.Port) + "/" + hex.EncodeToString(b)
+					bs, bb, bok := httpProbe(ctx, client, bu)
+					baseSt, baseLen, baseOK = bs, len(bb), bok
+				}
+				for _, dr := range dictRules {
+					select {
+					case <-ctx.Done():
+						if len(hits) > 0 && a.Exposure == "" {
+							if bb, e := json.Marshal(hits); e == nil {
+								a.Exposure = string(bb)
+							}
+						}
+						return
+					default:
+					}
+					u := a.Scheme + "://" + host + ":" + strconv.Itoa(a.Port) + dr.Path
+					st, body, ok := httpProbe(ctx, client, u)
+					if !ok {
+						continue
+					}
+					hit := false
+					if dr.Marker != "" {
+						hit = st == http.StatusOK && strings.Contains(strings.ToLower(string(body)), strings.ToLower(dr.Marker))
+					} else if baseOK {
+						baseSt0, baseLen0 := baseSt, baseLen
+						if baseSt0 >= 400 && st == http.StatusOK {
+							hit = true
+						} else if baseSt0 == http.StatusOK && st == http.StatusOK && baseLen0 > 0 {
+							d := baseLen0 - len(body)
+							if d < 0 {
+								d = -d
+							}
+							hit = d > baseLen0/5
+						}
+					}
+					if hit {
+						hits = append(hits, map[string]string{"path": dr.Path, "note": dr.Note})
 					}
 				}
 			}
@@ -177,4 +231,58 @@ func fetchSwaggerPaths(ctx context.Context, client *http.Client, host string, po
 		return out
 	}
 	return nil
+}
+
+// httpProbe 单次 GET：返回 (状态码, body, ok)（v6.17.0 路径字典探测用）。
+func httpProbe(ctx context.Context, client *http.Client, u string) (int, []byte, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, nil, false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; zichan/1.0)")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, false
+	}
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
+	if rerr != nil {
+		return 0, nil, false
+	}
+	return resp.StatusCode, body, true
+}
+
+// loadPathDict 解析设置 path_dict（逗号/换行/分号分隔）为附加探测规则
+// （v6.17.0）。条目形态："/admin"（无特征词：用随机路径基线对比判定）或
+// "/admin::Keyword"（body 包含 Keyword 即命中）。最多 50 条；# 开头为注释。
+func loadPathDict(opt Options) []exposureRule {
+	raw := opt.Tools["path_dict"]
+	if raw == "" {
+		return nil
+	}
+	split := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == ';' || r == '\t'
+	})
+	out := make([]exposureRule, 0, len(split))
+	for _, ent := range split {
+		ent = strings.TrimSpace(ent)
+		if ent == "" || strings.HasPrefix(ent, "#") {
+			continue
+		}
+		path, marker := ent, ""
+		if i := strings.Index(ent, "::"); i >= 0 {
+			path, marker = ent[:i], ent[i+2:]
+		}
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		if path == "/" {
+			continue
+		}
+		out = append(out, exposureRule{Path: path, Marker: marker, Note: "自定义路径探测命中（字典）"})
+		if len(out) >= 50 {
+			break
+		}
+	}
+	return out
 }

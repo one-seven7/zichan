@@ -47,7 +47,10 @@ func (v *VirusTotalCollector) Collect(ctx context.Context, proj *model.Project, 
 		if cursor != "" {
 			u += "&cursor=" + cursor
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
 		req.Header.Set("x-apikey", v.Key)
 		resp, err := client.Do(req)
 		if err != nil {

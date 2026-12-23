@@ -30,6 +30,11 @@ func splitDictWords(text string) []string {
 
 // handleGetImportDict GET /api/projects/{id}/dict
 func (s *Server) handleGetImportDict(w http.ResponseWriter, r *http.Request) {
+	// v6.16.0 fix: bogus project id now 404s like sibling endpoints instead of
+	// returning an empty list.
+	if _, err := s.Store.GetProject(pathID(r)); writeStoreErr(w, err) {
+		return
+	}
 	words, err := s.Store.GetImportDict(pathID(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -55,6 +60,17 @@ func (s *Server) handlePutImportDict(w http.ResponseWriter, r *http.Request) {
 	words := body.Words
 	if len(words) == 0 && body.Text != "" {
 		words = splitDictWords(body.Text)
+	}
+	// v6.16.0: the words-array path previously stored entries verbatim (untrimmed
+	// duplicates like ["  admin ","admin"] landed in the dnsbrute dictionary);
+	// run the same cleaning as the text path (trim / drop #-comments / dedup).
+	if len(words) > 0 {
+		words = splitDictWords(strings.Join(words, "\n"))
+	}
+	// v6.16.0 fix: cap the manual word list like the auto-extract path - an
+	// unbounded PUT previously accepted hundreds of thousands of rows in one tx.
+	if len(words) > 5000 {
+		words = words[:5000]
 	}
 	if err := s.Store.SetImportDict(proj.ID, words); err != nil {
 		writeErr(w, 500, err.Error())

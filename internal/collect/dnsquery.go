@@ -11,6 +11,7 @@
 package collect
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"math/rand"
@@ -75,28 +76,60 @@ type dnsAnswer struct {
 // 属确定性答案，调用方按未解析处理、无需换服务器重试）。
 var dnsErrNoAnswer = errors.New("dns: no answer")
 
+// LookupCNAME 查询主机 CNAME（UDP 客户端，逐本地服务器尝试，单次 ≤1s，
+// 失败/无 CNAME 返回空串；末尾点号已去除）。v6.17.0 子域名接管检测用。
+func LookupCNAME(ctx context.Context, host string) string {
+	for _, ns := range localDNSServers() {
+		if ctx.Err() != nil {
+			return ""
+		}
+		actx, cancel := context.WithTimeout(ctx, time.Second)
+		ans, err := dnsQueryOnce(actx, ns, host, dnsTypeCNAME)
+		cancel()
+		if err == nil && ans.CNAME != "" {
+			return strings.TrimSuffix(ans.CNAME, ".")
+		}
+	}
+	return ""
+}
+
 // dnsQueryOnce 组包发送一次 UDP 查询并解析应答（单发，不跟随 CNAME——
 // 链路跟随与服务器切换统一由 resolveSelfUDP 编排）。
 // 返回值语义：err==nil 且 IPs 为空时可能携带 CNAME（调用方跟链）；
 // dnsErrNoAnswer 表示 rcode 异常的确定性无答案；TC（截断）返回截断错误，
 // 由调用方回退系统解析器；其余错误（超时/网络）可换服务器重试。
 // server 可为纯 IP（自动补 53 端口）或已带端口的 "ip:port"。
-func dnsQueryOnce(server, host string, qtype uint16) (dnsAnswer, error) {
+// v6.16.0: takes ctx - per-attempt deadline derives from it so a cancelled scan
+// stops issuing UDP attempts immediately.
+func dnsQueryOnce(ctx context.Context, server, host string, qtype uint16) (dnsAnswer, error) {
 	var ans dnsAnswer
+	if err := ctx.Err(); err != nil {
+		return ans, err
+	}
 	query, id, err := buildDNSQuery(host, qtype)
 	if err != nil {
 		return ans, err
+	}
+	// attempt deadline: min(dnsQueryTimeout, remaining ctx budget)
+	timeout := dnsQueryTimeout
+	if d, ok := ctx.Deadline(); ok {
+		if rem := time.Until(d); rem < timeout {
+			timeout = rem
+		}
+	}
+	if timeout <= 0 {
+		return ans, context.Canceled
 	}
 	addr := server
 	if _, _, err := net.SplitHostPort(server); err != nil {
 		addr = net.JoinHostPort(server, "53")
 	}
-	conn, err := net.DialTimeout("udp", addr, dnsQueryTimeout)
+	conn, err := net.DialTimeout("udp", addr, timeout)
 	if err != nil {
 		return ans, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(dnsQueryTimeout))
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if _, err = conn.Write(query); err != nil {
 		return ans, err
 	}

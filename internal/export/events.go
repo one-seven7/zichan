@@ -17,13 +17,18 @@ func EventsExcel(events []*model.AssetEvent, projNames map[string]string) (*exce
 	const sheet = "事件"
 	f.SetSheetName("Sheet1", sheet)
 	head := []string{"时间", "项目", "类型", "域名", "IP", "端口", "详情"}
-	for i, h := range head {
-		f.SetCellStr(sheet, cell(i+1, 1), h)
-	}
 	sw, err := f.NewStreamWriter(sheet)
 	if err != nil {
 		return nil, err
 	}
+	// v6.16.0 fix: headers must go through the StreamWriter - cells written via
+	// SetCellStr BEFORE NewStreamWriter are silently dropped when Flush replaces
+	// the worksheet XML (exported events xlsx had no header row at all).
+	hc := make([]any, len(head))
+	for i, h := range head {
+		hc[i] = any(h)
+	}
+	_ = sw.SetRow("A1", hc)
 	redStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "F85149"}})
 	for i, e := range events {
 		rowNum := i + 2

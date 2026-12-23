@@ -35,6 +35,11 @@ type shodanResp struct {
 		Domains   []string `json:"domains"`
 		Product   string `json:"product"`
 		Title     string `json:"title"`
+		// v6.16.0: web title/server also live under http{} - fallback mapping.
+		HTTP      struct {
+			Title  string `json:"title"`
+			Server string `json:"server"`
+		} `json:"http"`
 	} `json:"matches"`
 	Error string `json:"error"`
 }
@@ -68,7 +73,7 @@ func (c *ShodanCollector) Collect(ctx context.Context, proj *model.Project, tgt 
 // search 调用 Shodan host/search API（GET + key 参数）。
 func (c *ShodanCollector) search(ctx context.Context, query string) ([]*model.Asset, error) {
 	u := shodanAPI + "?key=" + url.QueryEscape(c.Key) +
-		"&query=" + url.QueryEscape(query) + "&minify=true"
+		"&query=" + url.QueryEscape(query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -79,6 +84,11 @@ func (c *ShodanCollector) search(ctx context.Context, query string) ([]*model.As
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// v6.16.0 fix: check status before decoding - proxy/CDN/WAF HTML error
+	// pages decoded as JSON produced misleading parse errors.
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s API HTTP %d", "Shodan", resp.StatusCode)
+	}
 	var sr shodanResp
 	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
 		return nil, fmt.Errorf("解析 Shodan 响应失败: %w", err)
@@ -89,6 +99,12 @@ func (c *ShodanCollector) search(ctx context.Context, query string) ([]*model.As
 	var assets []*model.Asset
 	for _, m := range sr.Matches {
 		a := &model.Asset{IP: m.IP, Port: m.Port, Server: m.Product, Title: m.Title}
+		if a.Title == "" {
+			a.Title = m.HTTP.Title
+		}
+		if a.Server == "" {
+			a.Server = m.HTTP.Server
+		}
 		if len(m.Hostnames) > 0 {
 			a.Host = m.Hostnames[0]
 		}
@@ -127,8 +143,13 @@ func (s *ShodanCollector) IPQuery(ctx context.Context, ip string, size int) ([]*
 	if ip == "" {
 		return nil, nil
 	}
-	u := "https://api.shodan.io/api/shodan/host/" + ip + "?key=" + s.Key
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	// v6.16.0 修复：URL 此前多一段 /api（/api/shodan/host/），与官方文档端点
+	// /shodan/host/{ip} 不符——每次反查必 404，功能自上线即失效。
+	u := "https://api.shodan.io/shodan/host/" + ip + "?key=" + s.Key
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

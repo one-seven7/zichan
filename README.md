@@ -34,6 +34,7 @@ zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创�
 - **v6.13.3 报告版式修复与优化轮**：Word 报告**封面恢复「人员 / 单位」空行**（值恒为空、由使用者自行填写，程序不接入任何个人信息）；新增**目录页**（TOC 域 + `updateFields`，Word/WPS 打开自动生成目录条目，也可全选按 F9）；章/节标题带**大纲级别**（导航窗格可直接跳转）；修复**行距异常**（此前 12pt 正文按字号放大成三倍行距、工具列表上下间隔过大，现统一单倍行距）。工程优化：事件实时推送口径与落库一致（截断丢弃的事件不再推送 WS/Webhook）、调度器到期项目 SQL 粗筛（不再每分钟全表拉取）、导入归类 O(n²)→O(n)、HTTP 探测 client 补 30s 整体超时兜底、会话 Cookie HTTPS 下自动加 Secure、事件 asset_key 构造收敛 `store.EventAssetKey`、`api_extra.go`（971 行）按职责拆分为 assets/events/settings/import/dict 五个文件（全部 < 400 行）
 - **v6.14 导出模板 v2**：**资产台账 Excel**（六 sheet 精排版：总览指标卡+分布表、明细冻结/筛选/着色、域名聚合、高危发现与处置建议、证书临期预警、变动事件；替换旧「汇总+按根域分页」）与**资产测绘报告 Word**（封面/目录/概述统计/工具整理/资产分布/高危发现与处置/证书到期/资产清单，清单按 项目→根域 两级小节）；两者均支持**单项目与全部项目**两种作用域（全项目版各 sheet 带「项目」列、Word 按 6.N 项目分组），新增 GET /api/export/excel 全项目 Excel 导出；Word 版式逐表对齐样稿（8 张表列宽与字号一致，标题字号由 styles.xml 承载：heading1 22pt 加粗 / heading2 黑体 16pt，封面表格上下垂直居中，封面底部单位/部门签署行）
 - **v6.15 封面信息可填写（模板化）**：导出面板（单项目 / 全部项目）新增**人员 / 单位 / 部门**输入框，一键保存为封面模板，下次导出自动带出（GET / PUT `/api/report/cover`）；**Word 报告**封面「人员 / 单位」行与底部「单位 / 部门」签署行接入填写值，**仅域名 Excel** 汇总页同步展示三行（留空与 Word 封面口径一致）；导出链接直接携带填写值（`?person=&unit=&dept=`，优先于已存模板），下载文件与面板输入强一致；修复仅域名汇总页表头覆盖「域名数」行的存量 bug
+- **v6.16.0 修复与加固轮**：修复 CIDR 目标本地扫描恒为零产出、httpx 并发写 map 崩溃、Shodan IP 反查 URL 错误、空轮次误发下线事件、导入探测取消后误判下线、导入行 service 命名与扫描产物不一致（含一次性数据迁移）、探测超时未接 ctx、台账「域名聚合」列错位、事件导出表头丢失、登录锁定改按来源 IP 隔离、**详情页新增「停止扫描」按钮**（手动/定时扫描共用）、Censys/chinaz 响应解析与 Key 验证修复（成功判定大小写/状态码反置）、SecurityTrails 历史 IP 解析修复、Hunter 域名字段修正、设置页「验证此 Key」按钮对双键平台生效、图标筛选可从 UI 清除、聚合视图分页按聚合组切页
 - **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
 
 ## 快速开始
@@ -179,6 +180,7 @@ log:
 | GET | `/api/projects/{id}/assets` | 资产列表（`?agg=1` 按域名聚合） |
 | POST | `/api/projects/{id}/assets/delete` | 手动删除资产（body `{"host":"x.com","reason":"可选原因"}`，级联清理事件并留痕） |
 | GET | `/api/projects/{id}/assets/roots` | 项目全部归属目标（目标筛选下拉数据源，含未归属标记） |
+| GET | `/api/projects/{id}/assets/tags` | 项目全部资产标签（标签筛选下拉数据源） |
 | POST | `/api/projects/{id}/assets/import` | 批量导入手工资产（body `{"raw":"域名/IP/URL 混排文本"}`） |
 | GET | `/api/projects/{id}/events` | 事件列表，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
 | GET | `/api/projects/{id}/export` | 导出 Excel（`?type=domains` 仅域名视图含封面三行；`?format=json` JSON；`?format=word` 资产测绘报告 Word v2，含目录页；`?person=&unit=&dept=` 封面信息覆盖已存模板） |

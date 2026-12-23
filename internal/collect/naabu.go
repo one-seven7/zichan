@@ -128,6 +128,9 @@ func portListArg(ports []int) string {
 
 // collapsePortRanges 排序去重后把连续端口折叠为 "a-b" 区段（逗号分隔）。
 func collapsePortRanges(ports []int) string {
+	if len(ports) == 0 {
+		return "" // v6.16.0: empty input previously panicked on sorted[0]
+	}
 	sorted := append([]int(nil), ports...)
 	sort.Ints(sorted)
 	var parts []string

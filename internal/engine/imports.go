@@ -17,9 +17,6 @@ import (
 	"zichan/internal/model"
 )
 
-// importsTargetRoot marks probe products (Root=imports grouping in frontend).
-const importsTargetRoot = "imports"
-
 // importsProbeLimit caps how many import rows are probed per round (same as store).
 const importsProbeLimit = 1000
 
@@ -157,7 +154,10 @@ func (p *Pipeline) ProbeImportAssets(ctx context.Context, proj *model.Project, o
 					go func(host, ip string, port int) {
 						defer wg.Done()
 						defer func() { <-httpSem }()
-						addAssets(importPortAsset(ctx, proj.ID, importsTargetRoot, host, ip, port, opt.HTTPTimeout))
+						// v6.17.0: probe products carry the real import-row root - the old
+					// Root=imports marker made the first rescan emit one-time "changed"
+					// events (Root participates in fingerprintChanged).
+					addAssets(importPortAsset(ctx, proj.ID, e.root, host, ip, port, opt.HTTPTimeout))
 					}(e.host, ip, port)
 				}
 			}
@@ -183,7 +183,10 @@ func importPortAsset(ctx context.Context, projID, root, host, ip string, port in
 	}
 	if collect.IsWebPort(port) {
 		if list := collect.ProbeHTTPEndpoint(ctx, host, ip, port, timeout); len(list) > 0 {
-			a.Scheme, a.Title, a.Server, a.StatusCode = list[0].Scheme, list[0].Title, list[0].Server, list[0].StatusCode
+			// v6.16.0 rev2: carry BodyHash too - without it import-sourced web assets
+			// never participate in body-hash tamper monitoring even though the probe
+			// already fetched the response body (diff requires both hashes non-empty).
+			a.Scheme, a.Title, a.Server, a.StatusCode, a.BodyHash = list[0].Scheme, list[0].Title, list[0].Server, list[0].StatusCode, list[0].BodyHash
 		}
 	}
 	return []*model.Asset{a}

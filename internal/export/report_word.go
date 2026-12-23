@@ -38,8 +38,11 @@ func LoadReportInput(st *store.Store, p *model.Project) (ReportInput, error) {
 	person, _ := st.GetSetting("report_person")
 	unit, _ := st.GetSetting("report_unit")
 	dept, _ := st.GetSetting("report_dept")
+	// v6.17.0：封面 Logo（设置 report_logo 存 data URL，仅支持 PNG）。
+	logoRaw, _ := st.GetSetting("report_logo")
+	logo, _ := decodeLogoDataURL(logoRaw)
 	return ReportInput{Proj: p, Assets: assets, Events: events, ToolVersion: update.Version,
-		Person: person, Unit: unit, Dept: dept}, nil
+		Person: person, Unit: unit, Dept: dept, Logo: logo}, nil
 }
 
 // LoadAllReportInputs 装载全部项目报告数据。
@@ -59,7 +62,7 @@ func LoadAllReportInputs(st *store.Store) ([]ReportInput, error) {
 	return ins, nil
 }
 
-// mkTableW 自定义列宽表格（wordGridList 固定五列之外的变体）。
+// mkTableW 自定义列宽表格（v6.16.0: 原五列 mkTable 已删除，本函数是唯一表格原语）。
 func mkTableW(headers []string, rows [][]string, widths []int, cellSz string) *wEl {
 	total := 0
 	for _, wd := range widths {
@@ -171,17 +174,30 @@ func FromReportWord(ins []ReportInput) ([]byte, error) {
 	for _, in := range ins {
 		merged = append(merged, in.Assets...)
 	}
+	// v6.17.0：封面 Logo（多项目取首个非空）；无 Logo 时输出与旧版完全一致。
+	var logo []byte
+	for _, in := range ins {
+		if len(in.Logo) > 0 {
+			logo = in.Logo
+			break
+		}
+	}
 
 	// 封面：标题 + 11 空段 + 字段表 + 10 空段 + 单位/部门签署行；整节垂直居中
 	//（sectPr vAlign=center，对齐用户模板）。签署行 16pt 加粗居中（单位 line=360；部门 340/330/578）。
 	body := []any{
 		paraTitle(wordReportTitle),
+	}
+	if len(logo) > 0 {
+		body = append(body, logoPara(logo))
+	}
+	body = append(body,
 		wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"),
 		wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"),
 		coverTable(reportCoverRows(ins)),
 		wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"),
 		wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"), wordPara("center"),
-	}
+	)
 	body = append(body, coverSignLines(coverInfo(ins))...)
 	body = append(body, sectPrCover(), paraTOCTitle(), paraTOCField(), sectPrPageBreak())
 
@@ -293,7 +309,7 @@ func FromReportWord(ins []ReportInput) ([]byte, error) {
 	}
 
 	body = append(body, sectPrBody())
-	return packDocx(wordDocumentXML(body))
+	return packDocx(wordDocumentXML(body), logo)
 }
 
 // ReportWordFileName Word 报告文件名（单项目带项目名，多项目用汇总名）。

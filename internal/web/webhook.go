@@ -23,11 +23,14 @@ const settingWebhookURL = "webhook_url"
 
 // webhookPublisher Webhook 发布器。
 type webhookPublisher struct {
-	mu       sync.Mutex
-	url      string       // 缓存的 webhook 地址
-	loadedAt time.Time    // 缓存时间
-	client   *http.Client
-	stop     chan struct{}
+	mu        sync.Mutex
+	url       string    // 缓存的 webhook 地址
+	ignore    string    // v6.16.0: cached webhook_ignore (previously re-read per message)
+	secret    string    // v6.16.0: cached webhook_secret (same)
+	loadedAt  time.Time // 缓存时间
+	loaded    bool      // v6.16.0: cache refresh now fires even when url is empty
+	client    *http.Client
+	stop      chan struct{}
 }
 
 // startWebhookPublisher 启动 webhook 发布器（订阅广播总线，后台 goroutine）。
@@ -64,12 +67,12 @@ func (w *webhookPublisher) dispatch(s *Server, m notify.Message) {
 	if m.Kind != notify.KindEvent && m.Kind != notify.KindScan {
 		return
 	}
-	u := w.currentURL(s)
-	if u == "" {
+	cfg := w.currentCfg(s)
+	if cfg.url == "" {
 		return
 	}
-	// v6.10.0 噪音控制：webhook_ignore 关键词（逗号分隔）命中 project/message 时跳过推送。
-	if ig := s.settingValue("webhook_ignore"); ig != "" {
+	// v6.16.0: webhook_ignore/secret read from the 60s cache (per-message DB reads removed).
+	if ig := cfg.ignore; ig != "" {
 		low := strings.ToLower(m.Project + " " + m.Message)
 		for _, kw := range strings.Split(ig, ",") {
 			if kw = strings.ToLower(strings.TrimSpace(kw)); kw != "" && strings.Contains(low, kw) {
@@ -86,12 +89,12 @@ func (w *webhookPublisher) dispatch(s *Server, m notify.Message) {
 	if err != nil {
 		return
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, u, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, cfg.url, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if secret := s.settingValue("webhook_secret"); secret != "" {
+	if secret := cfg.secret; secret != "" {
 		req.Header.Set("X-Zichan-Secret", secret)
 	}
 	resp, err := w.client.Do(req)
@@ -102,14 +105,29 @@ func (w *webhookPublisher) dispatch(s *Server, m notify.Message) {
 	_ = resp.Body.Close()
 }
 
-// currentURL 读 webhook_url 设置（60s 缓存，避免每条消息查库）。
-func (w *webhookPublisher) currentURL(s *Server) string {
+// webhookCfg 60s 缓存的 webhook 配置快照（url/ignore/secret 同批刷新）。
+type webhookCfg struct {
+	url, ignore, secret string
+}
+
+// currentCfg 读 webhook_url/ignore/secret 设置（60s 缓存，避免每条消息查库）。
+// v6.16.0: 全部字段在锁内读取——原先 dispatch 在锁外直接读 w.ignore/w.secret，
+// 今天恰好单 goroutine 安全，但第二条派发路径出现即是数据竞争。
+func (w *webhookPublisher) currentCfg(s *Server) webhookCfg {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.url != "" && time.Since(w.loadedAt) < time.Minute {
-		return w.url
+	// v6.16.0: url + ignore + secret share one 60s cache refresh (previously
+	// ignore/secret hit the DB on every dispatched message).
+	// v6.16.1 fix: cache the empty config too - the old `w.url != ""` conjunct
+	// made the disabled state re-read 3 settings per message, defeating the
+	// purpose of the cache; w.loaded alone is the correct freshness flag.
+	if w.loaded && time.Since(w.loadedAt) < time.Minute {
+		return webhookCfg{url: w.url, ignore: w.ignore, secret: w.secret}
 	}
 	w.url = strings.TrimSpace(s.settingValue(settingWebhookURL))
+	w.ignore = s.settingValue("webhook_ignore")
+	w.secret = s.settingValue("webhook_secret")
 	w.loadedAt = time.Now()
-	return w.url
+	w.loaded = true
+	return webhookCfg{url: w.url, ignore: w.ignore, secret: w.secret}
 }

@@ -133,6 +133,19 @@ func expandCIDR(s string) ([]string, bool) {
 		return nil, false
 	}
 	var out []string
+	// v6.16.0：/31（RFC 3021 点对点段）与 /32 此前静默扩零（循环区间为空）——
+	// /32 返回单主机本身，/31 返回两个地址（无网络/广播之分）。
+	if bits == 32 {
+		return []string{base.String()}, true
+	}
+	if bits == 31 {
+		ip1 := make(net.IP, 4)
+		copy(ip1, network)
+		ip2 := make(net.IP, 4)
+		copy(ip2, network)
+		ip2[3] = network[3] | 1
+		return []string{ip1.String(), ip2.String()}, true
+	}
 	for b := 1; b < (1 << (32 - bits)) - 1; b++ {
 		ip := make(net.IP, 4)
 		copy(ip, network)

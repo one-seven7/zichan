@@ -118,6 +118,9 @@ func (d *DNSBruteCollector) Collect(ctx context.Context, proj *model.Project, tg
 	for _, w := range dict {
 		hosts = append(hosts, w+"."+tgt.Root)
 	}
+	// v6.16.0 fix: dedupe BEFORE resolving - permute+dict overlap used to be
+	// queried twice (dedupe ran after ResolveMany and its result was never used).
+	hosts = dedupeHosts(hosts)
 	results := r.ResolveMany(ctx, hosts, nil)
 	var assets []*model.Asset
 	for _, res := range results {
@@ -128,7 +131,6 @@ func (d *DNSBruteCollector) Collect(ctx context.Context, proj *model.Project, tg
 			break // 每主机取首个 IP 即可，详细 IP 由 resolve 阶段补全
 		}
 	}
-	hosts = dedupeHosts(hosts) // v6.10.0：变异词与字典合并去重，避免重复 DNS 查询
 	opt.Logf("[dnsbrute] %s 字典 %d 项，命中 %d", tgt.Root, len(hosts), len(assets))
 	return assets, nil
 }

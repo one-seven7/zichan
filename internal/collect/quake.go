@@ -89,6 +89,10 @@ func (q *QuakeCollector) search(ctx context.Context, query string, size int) ([]
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// v6.16.0 fix: status check before decoding (proxy/WAF HTML as JSON trap).
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Quake API HTTP %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	if err != nil {
 		return nil, err

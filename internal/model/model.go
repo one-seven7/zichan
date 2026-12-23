@@ -12,6 +12,7 @@ type Project struct {
 	TargetsRaw  string    `json:"targets_raw"`  // 用户原始输入（逗号/换行分隔的主域名或 IP）
 	SourcesJSON string    `json:"sources_json"` // 启用的采集源（JSON 数组字符串）
 	IntervalMin int       `json:"interval_min"` // 定时重扫间隔（分钟，0 表示不自动重扫）
+	CronSpec    string    `json:"cron_spec"`    // v6.17.0 cron 计划任务（5 段式，非空时优先于 interval）
 	Status      string    `json:"status"`       // idle / running / error
 	LastScanAt  *time.Time `json:"last_scan_at"` // 最近一次扫描完成时间
 	CreatedAt   time.Time `json:"created_at"`

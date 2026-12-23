@@ -88,10 +88,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}/export", s.handleExport)
 	mux.HandleFunc("GET /api/report/cover", s.handleReportCoverGet)
 	mux.HandleFunc("PUT /api/report/cover", s.handleReportCoverSave)
+	mux.HandleFunc("POST /api/projects/{id}/snapshots", s.handleSnapshotCreate)          // v6.17.0 快照对比
+	mux.HandleFunc("GET /api/projects/{id}/snapshots", s.handleSnapshotList)             // v6.17.0 快照列表
+	mux.HandleFunc("DELETE /api/projects/{id}/snapshots/{sid}", s.handleSnapshotDelete)  // v6.17.0 删除快照
+	mux.HandleFunc("GET /api/projects/{id}/snapshots/diff", s.handleSnapshotDiff)        // v6.17.0 快照对比
+	mux.HandleFunc("GET /api/projects/{id}/snapshots/diff/export", s.handleSnapshotDiffExport) // v6.17.0 对比导出
 	mux.HandleFunc("GET /api/export/excel", s.handleExportAllExcel) // v6.14 全部项目资产台账 Excel
 	mux.HandleFunc("GET /api/export/word", s.handleExportAllWord) // v6.13.0 全部项目 Word 整备报告
 	mux.HandleFunc("GET /api/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/events/export", s.handleEventsExport)
+	mux.HandleFunc("GET /metrics", s.handleMetrics) // v6.17.0 Prometheus 指标
+	mux.HandleFunc("GET /docs", s.handleDocsPage)   // v6.17.0 API 文档页
 	mux.HandleFunc("GET /api/ws", s.handleWS)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
@@ -118,8 +125,17 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /", http.FileServer(http.FS(sub)))
 	}
 	// 资产截图静态服务（登录门禁之内；文件名即 assets.screenshot 存储值）。
+	// v6.16.0 fix: plain http.FileServer serves directory listings - swap for a
+	// files-only handler (404 on anything not a regular file path).
 	screensDir := filepath.Join(filepath.Dir(s.Cfg.Database.Path), "screenshots")
-	mux.Handle("GET /screenshots/", http.StripPrefix("/screenshots/", http.FileServer(http.Dir(screensDir))))
+	mux.Handle("GET /screenshots/", http.StripPrefix("/screenshots/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if name == "" || strings.HasSuffix(name, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(screensDir, filepath.FromSlash(name)))
+	})))
 	return s.authMiddleware(logMiddleware(mux))
 }
 

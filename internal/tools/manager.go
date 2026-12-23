@@ -517,7 +517,11 @@ func (m *Manager) extractExe(spec Spec, zipPath string) (string, error) {
 		var only *zip.File
 		for _, f := range r.File {
 			if f.FileInfo().IsDir() || strings.HasSuffix(strings.ToLower(f.Name), ".txt") ||
-				strings.HasSuffix(strings.ToLower(f.Name), ".md") || strings.HasSuffix(strings.ToLower(f.Name), ".LICENSE") {
+				strings.HasSuffix(strings.ToLower(f.Name), ".md") ||
+				// v6.16.0 fix: ".LICENSE" can never match a lowercased name; also
+				// treat a bare LICENSE (no extension) as a non-candidate.
+				strings.HasSuffix(strings.ToLower(f.Name), ".license") ||
+				strings.EqualFold(f.Name, "LICENSE") {
 				continue
 			}
 			if only != nil {

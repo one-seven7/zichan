@@ -157,10 +157,18 @@ func (r *DNSResolver) resolveSelfUDP(ctx context.Context, host string) (ips []st
 	cur := host
 	visited := map[string]bool{host: true} // 已访问名字：防服务器回环 CNAME 造成的重复查询
 	for hop := 0; hop < 4 && cur != ""; hop++ { // CNAME 链最多跟 4 跳
+		if err := ctx.Err(); err != nil {
+			return ips, chain, definitive
+		}
 		var ans dnsAnswer
 		ok := false
 		for _, ns := range servers {
-			a, err := dnsQueryOnce(ns, cur, dnsTypeA)
+			// v6.16.0 fix: per-attempt deadline derives from ctx now (previously the
+			// ctx parameter was ignored - a cancelled scan kept issuing fixed-3s
+			// UDP attempts for up to ~72s per host).
+			actx, acancel := context.WithTimeout(ctx, 3*time.Second)
+			a, err := dnsQueryOnce(actx, ns, cur, dnsTypeA)
+			acancel()
 			if err == nil {
 				ans = a
 				ok = true
@@ -180,7 +188,9 @@ func (r *DNSResolver) resolveSelfUDP(ctx context.Context, host string) (ips []st
 		// 避免大规模扫描下每跳双倍查询延迟）。
 		if len(ans.IPs) == 0 {
 			for _, ns := range servers {
-				a6, err := dnsQueryOnce(ns, cur, dnsTypeAAAA)
+				a6ctx, a6cancel := context.WithTimeout(ctx, 3*time.Second)
+				a6, err := dnsQueryOnce(a6ctx, ns, cur, dnsTypeAAAA)
+				a6cancel()
 				if err == nil {
 					ips = append(ips, a6.IPs...)
 					definitive = definitive || len(a6.IPs) > 0

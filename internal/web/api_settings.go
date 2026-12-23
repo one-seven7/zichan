@@ -39,6 +39,11 @@ type settingsPayload struct {
 	WebhookURL         string `json:"webhook_url"`             // v6.7.0 事件 Webhook 通知地址
 	WebhookSecret      string `json:"webhook_secret"`          // v6.7.0 Webhook 签名头
 	WebhookIgnore      string `json:"webhook_ignore"`          // v6.10.0 Webhook 噪音过滤关键词（逗号分隔）
+	AlertFlapDedupMin  string `json:"alert_flap_dedup_min"`    // v6.17.0 事件抖动抑制窗口（分钟，0=关）
+	AlertQuietHours    string `json:"alert_quiet_hours"`       // v6.17.0 静默时段（"23:00-08:00"，空=关）
+	PathDict           string `json:"path_dict"`              // v6.17.0 路径字典（逗号/换行分隔，/admin 或 /admin::关键词）
+	ReportLogo         string `json:"report_logo"`             // v6.17.0 Word 封面 Logo（PNG data URL，≤512KB）
+	DDGEnabled         string `json:"ddg_enabled"`             // v6.17.0 DuckDuckGo 子域源开关（1=启用）
 	MaxConcurrentScans string `json:"max_concurrent_scans"`    // v6.7.0 全局并发扫描上限（0 = 不限制）
 	EventRetentionDays string `json:"event_retention_days"`
 	PortRange          string `json:"port_range"` // 端口扫描范围（如 "80,443,1000-2000"，空 = 内置默认端口表）
@@ -78,6 +83,11 @@ var settingFields = []struct {
 	{"webhook_url", "text", func(p *settingsPayload) string { return p.WebhookURL }},
 	{"webhook_secret", "text", func(p *settingsPayload) string { return p.WebhookSecret }},
 	{"webhook_ignore", "text", func(p *settingsPayload) string { return p.WebhookIgnore }},
+	{"alert_flap_dedup_min", "text", func(p *settingsPayload) string { return p.AlertFlapDedupMin }},
+	{"alert_quiet_hours", "text", func(p *settingsPayload) string { return p.AlertQuietHours }},
+	{"path_dict", "text", func(p *settingsPayload) string { return p.PathDict }},
+	{"report_logo", "text", func(p *settingsPayload) string { return p.ReportLogo }},
+	{"ddg_enabled", "text", func(p *settingsPayload) string { return p.DDGEnabled }},
 	{"max_concurrent_scans", "text", func(p *settingsPayload) string { return p.MaxConcurrentScans }},
 	{"event_retention_days", "text", func(p *settingsPayload) string { return p.EventRetentionDays }},
 	{"port_range", "text", func(p *settingsPayload) string { return p.PortRange }},
@@ -95,10 +105,13 @@ var knownSettings = func() []string {
 
 // handleGetSettings GET /api/settings
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	// v6.16.0: one GetAllSettings query instead of 34 sequential GetSetting calls.
+	all, err := s.Store.GetAllSettings()
 	out := map[string]string{}
-	for _, k := range knownSettings {
-		v, _ := s.Store.GetSetting(k)
-		out[k] = v
+	if err == nil {
+		for _, k := range knownSettings {
+			out[k] = all[k]
+		}
 	}
 	writeJSON(w, 200, out)
 }

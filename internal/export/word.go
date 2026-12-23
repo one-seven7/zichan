@@ -10,7 +10,9 @@ package export
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/base64"
 	"encoding/xml"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,15 +33,86 @@ const (
 
 // 清单表列宽（模板正文表实测 675/2242/3191/1936/1582）与封面表列宽（1775/5772）。
 var (
-	wordGridList  = []int{675, 2242, 3191, 1936, 1600}
 	wordGridCover = []int{1775, 5772}
 )
 
-// docHeaders 模板清单表列头。
-var docHeaders = []string{"序号", "域名", "状态/title", "危害", "修改建议"}
-
 // wordDocRelID document.xml 在根关系中的 ID。
 const wordDocRelID = "rId1"
+
+// wordLogoRelID 封面 Logo 图片在 document.xml.rels 中的关系 ID（v6.17.0；
+// settings=rId1、styles=rId2，图片取下一个空闲号）。
+const wordLogoRelID = "rId3"
+
+// decodeLogoDataURL 解析设置 report_logo（仅支持 "data:image/png;base64," 前缀），
+// 校验 PNG 魔数与体积上限（512KB），返回 PNG 字节。非法输入返回 (nil, false)。
+func decodeLogoDataURL(s string) ([]byte, bool) {
+	const prefix = "data:image/png;base64,"
+	if !strings.HasPrefix(s, prefix) {
+		return nil, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, prefix))
+	if err != nil || len(raw) == 0 || len(raw) > 512*1024 {
+		return nil, false
+	}
+	if len(raw) < 8 || raw[0] != 0x89 || raw[1] != 'P' || raw[2] != 'N' || raw[3] != 'G' {
+		return nil, false
+	}
+	return raw, true
+}
+
+// pngSize 从 PNG IHDR 读像素宽高（字节 16..23 大端）；异常返回 (0,0)。
+func pngSize(b []byte) (int, int) {
+	if len(b) < 24 || b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' {
+		return 0, 0
+	}
+	w := int(b[16])<<24 | int(b[17])<<16 | int(b[18])<<8 | int(b[19])
+	h := int(b[20])<<24 | int(b[21])<<16 | int(b[22])<<8 | int(b[23])
+	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+		return 0, 0
+	}
+	return w, h
+}
+
+// logoPara 封面 Logo 段落（居中内嵌图片，宽 ≤9.5cm 等比缩放；v6.17.0）。
+// 全部经 mk 树构造（命名空间属性就地声明，无 raw XML 注入面）。
+func logoPara(png []byte) *wEl {
+	const emuPerPx = 9525
+	w, h := pngSize(png)
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	cx, cy := w*emuPerPx, h*emuPerPx
+	if cx > 3600000 {
+		cy = cy * 3600000 / cx
+		cx = 3600000
+	}
+	nsA := "http://schemas.openxmlformats.org/drawingml/2006/main"
+	nsPic := "http://schemas.openxmlformats.org/drawingml/2006/picture"
+	nsWP := "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+	px := mk("w:p", nil,
+		mk("w:pPr", nil, mk("w:jc", mkAttrs("w:val", "center"))),
+		mk("w:r", nil,
+			mk("w:drawing",
+				mkAttrs("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+				mk("wp:inline", mkAttrs("xmlns:wp", nsWP, "distT", "0", "distB", "0", "distL", "0", "distR", "0"),
+					mk("wp:extent", mkAttrs("cx", fmt.Sprint(cx), "cy", fmt.Sprint(cy))),
+					mk("wp:docPr", mkAttrs("id", "1", "name", "logo")),
+					mk("wp:graphic", mkAttrs("xmlns:a", nsA),
+						mk("a:graphicData", mkAttrs("uri", nsPic),
+							mk("pic:pic", mkAttrs("xmlns:pic", nsPic),
+								mk("pic:nvPicPr", nil,
+									mk("pic:cNvPr", mkAttrs("id", "1", "name", "logo")),
+									mk("pic:cNvPicPr", nil)),
+								mk("pic:blipFill", nil,
+									mk("a:blip", mkAttrs("r:embed", wordLogoRelID)),
+									mk("a:stretch", nil, mk("a:fillRect", nil))),
+								mk("pic:spPr", nil,
+									mk("a:xfrm", nil,
+										mk("a:off", mkAttrs("x", "0", "y", "0")),
+										mk("a:ext", mkAttrs("cx", fmt.Sprint(cx), "cy", fmt.Sprint(cy)))),
+									mk("a:prstGeom", mkAttrs("prst", "rect"), mk("a:avLst", nil))))))))))
+	return px
+}
 
 // ---------- 动态 XML 元素构件 ----------
 
@@ -231,49 +304,6 @@ func wordBorders() *wEl {
 		b("w:insideH"), b("w:insideV"))
 }
 
-// mkTable 模板五列清单表：固定布局 + 全边框 + 模板列宽，表头行加粗；
-// 序号列由调用方在 rows 中直接给出（每张表从 1 重新编号，模板口径）。
-func mkTable(headers []string, rows [][]string) *wEl {
-	widths := wordGridList
-	total := 0
-	for _, wd := range widths {
-		total += wd
-	}
-	pr := mk("w:tblPr", nil,
-		mk("w:tblW", mkAttrs("w:w", strconv.Itoa(total), "w:type", "dxa")),
-		mk("w:tblLayout", mkAttrs("w:type", "fixed")),
-		wordBorders(),
-	)
-	grid := mk("w:tblGrid", nil)
-	for _, wd := range widths {
-		grid.Children = append(grid.Children, mk("w:gridCol", mkAttrs("w:w", strconv.Itoa(wd))))
-	}
-	cell := func(text string, bold bool, i int) *wEl {
-		tcPr := mk("w:tcPr", nil, mk("w:tcW", mkAttrs("w:w", strconv.Itoa(widths[i]), "w:type", "dxa")))
-		return mk("w:tc", nil, tcPr, mk("w:p", nil, wordRun(text, bold, "")))
-	}
-	trs := make([]any, 0, len(rows)+3)
-	trs = append(trs, pr, grid)
-	hc := make([]any, 0, len(headers))
-	for i, h := range headers {
-		hc = append(hc, cell(h, true, i))
-	}
-	trs = append(trs, mk("w:tr", nil, hc...))
-	for _, r := range rows {
-		cells := make([]any, 0, len(r))
-		for i, c := range r {
-			w := 0
-			if i < len(widths) {
-				w = i
-			}
-			cells = append(cells, cell(c, false, w))
-		}
-		trs = append(trs, mk("w:tr", nil, cells...))
-	}
-	return mk("w:tbl", nil, trs...)
-}
-
-
 // coverTable 封面字段两列表（1775/5772，常规字重，同清单表边框观感）。
 func coverTable(rows [][2]string) *wEl {
 	total := wordGridCover[0] + wordGridCover[1]
@@ -299,14 +329,6 @@ func coverTable(rows [][2]string) *wEl {
 func coverCell(text string, width int) *wEl {
 	tcPr := mk("w:tcPr", nil, mk("w:tcW", mkAttrs("w:w", strconv.Itoa(width), "w:type", "dxa")))
 	// v6.14：封面字段表按用户模板用 16pt（sz=32）——此前继承默认 10.5pt，字号不一致。
-	return mk("w:tc", nil, tcPr, wordPara("center", wordRun(text, false, "32")))
-}
-
-// coverCellSpan 封面单格通栏单元格（标签行，值留空待填；v6.14 按用户模板）。
-func coverCellSpan(text string, width int) *wEl {
-	tcPr := mk("w:tcPr", nil,
-		mk("w:tcW", mkAttrs("w:w", strconv.Itoa(width), "w:type", "dxa")),
-		mk("w:gridSpan", mkAttrs("w:val", "2")))
 	return mk("w:tc", nil, tcPr, wordPara("center", wordRun(text, false, "32")))
 }
 
@@ -359,8 +381,14 @@ func wordDocumentXML(body []any) string {
 }
 
 // wordContentTypes [Content_Types].xml（声明 document.xml 与 settings.xml 的部件类型）。
-func wordContentTypes() string {
+func wordContentTypes(logo bool) string {
+	png := ""
+	if logo {
+		// v6.17.0: png default only declared when the cover logo part exists
+		png = `<Default Extension="png" ContentType="image/png"/>`
+	}
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		png +
 		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
 		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
 		`<Default Extension="xml" ContentType="application/xml"/>` +
@@ -381,11 +409,18 @@ func wordRels() string {
 // wordDocumentRels document.xml 的部件关系：rId1 → settings.xml（目录域自动
 // 更新用）。settings 关系挂在 document.xml 名下（word/_rels/），与根关系分属
 // 两个命名空间、ID 互不冲突。
-func wordDocumentRels() string {
+func wordDocumentRels(logo bool) string {
+	img := ""
+	if logo {
+		// v6.17.0: cover logo relationship (next free rId; settings=rId1, styles=rId2)
+		img = `
+		<Relationship Id="` + wordLogoRelID + `" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>`
+	}
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
 		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
 		<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+		img +
 		`</Relationships>`
 }
 
@@ -406,17 +441,23 @@ func wordSettingsXML() string {
 }
 
 // packDocx zip 打包为 docx 字节流（v6.13.3 起含 settings.xml 及其关系件）。
-func packDocx(doc string) ([]byte, error) {
+// v6.17.0: logo 非空时额外打包 word/media/image1.png + png Content-Type + 图片关系；
+// logo 为空时部件表与旧版完全一致（字节级兼容）。
+func packDocx(doc string, logo []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	for _, part := range []struct{ name, data string }{
-		{"[Content_Types].xml", wordContentTypes()},
+	parts := []struct{ name, data string }{
+		{"[Content_Types].xml", wordContentTypes(len(logo) > 0)},
 		{"_rels/.rels", wordRels()},
-		{"word/_rels/document.xml.rels", wordDocumentRels()},
+		{"word/_rels/document.xml.rels", wordDocumentRels(len(logo) > 0)},
 		{"word/document.xml", doc},
 		{"word/settings.xml", wordSettingsXML()},
 		{"word/styles.xml", wordStylesXML()},
-	} {
+	}
+	if len(logo) > 0 {
+		parts = append(parts, struct{ name, data string }{"word/media/image1.png", string(logo)})
+	}
+	for _, part := range parts {
 		fe, err := zw.Create(part.name)
 		if err != nil {
 			return nil, err

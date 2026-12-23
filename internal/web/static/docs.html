@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API 接口文档 - zichan</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --green:#3fb950; --blue:#58a6ff; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--fg); font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; padding:24px; }
+  .wrap { max-width:1100px; margin:0 auto; }
+  h1 { font-size:20px; margin-bottom:6px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .note { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; margin:14px 0 18px; font-size:13px; color:var(--muted); }
+  .note code { color:var(--blue); }
+  input[type=search] { width:280px; padding:7px 10px; background:var(--panel); border:1px solid var(--border); border-radius:6px; color:var(--fg); margin-bottom:14px; }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+  th,td { text-align:left; padding:7px 12px; border-bottom:1px solid var(--border); font-size:13px; vertical-align:top; }
+  th { color:var(--muted); font-weight:600; background:#1c2128; }
+  td.m { font-family:ui-monospace,Consolas,monospace; white-space:nowrap; }
+  td.m span { font-weight:700; }
+  .get { color:var(--green); } .post { color:#d29922; } .put { color:var(--blue); } .del { color:#f85149; }
+  tr:hover td { background:#1c2128; }
+  code { font-family:ui-monospace,Consolas,monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>API 接口文档</h1>
+  <div class="muted">zichan v6.17.0 · 全部接口鉴权：会话 Cookie（登录后自动携带）或请求头 <code>X-API-Token: &lt;api_token&gt;</code></div>
+  <div class="note">程序化调用请在设置页配置 <code>api_token</code> 后携带请求头；<code>/metrics</code> 额外支持 <code>?token=&lt;api_token&gt;</code> 查询参数（Prometheus 抓取惯用形态）。下载类接口（export/snapshots/diff/export）直接浏览器打开即触发下载。</div>
+  <input type="search" placeholder="过滤接口（方法/路径/说明）" oninput="filter(this.value)">
+  <table id="routes">
+    <tr><th style="width:70px">方法</th><th style="width:360px">路径</th><th>说明</th></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/dashboard</td><td>仪表盘统计（项目数/在线域名数/今日事件/Top 目标）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects</td><td>项目列表</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/projects</td><td>创建项目（name/targets[]/sources[]/interval_min/cron_spec）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}</td><td>项目详情</td></tr>
+    <tr><td class="m"><span class="put">PUT</span></td><td class="m">/api/projects/{id}</td><td>更新项目可编辑字段</td></tr>
+    <tr><td class="m"><span class="del">DELETE</span></td><td class="m">/api/projects/{id}</td><td>删除项目（级联清资产/事件/运行记录/字典）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/projects/{id}/scan</td><td>触发扫描（异步，返回 202）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/scan-all</td><td>一键触发全部待扫描项目</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/projects/{id}/scan/stop</td><td>请求停止进行中的扫描（手动/定时共用）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/runs</td><td>扫描运行记录（?limit=）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/assets</td><td>资产列表（?agg=1 聚合视图；?root/?q/?tag/?icon/?limit/?offset 筛选分页）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/projects/{id}/assets/import</td><td>批量导入手工资产（body {"raw":"混排文本"}）</td></tr>
+    <tr><td class="m"><span class="put">PUT</span></td><td class="m">/api/projects/{id}/assets/{aid}</td><td>更新资产标签/备注</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/assets/tags</td><td>项目全部标签（筛选下拉数据源）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/assets/roots</td><td>项目全部归属目标（含未归属标记）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/assets/host/{host}</td><td>主机聚合详情（多 IP/端口合并视图）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/projects/{id}/assets/delete</td><td>手动删除资产（物理删除+级联事件）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/dict</td><td>项目子域名字典（dnsbrute 数据源）</td></tr>
+    <tr><td class="m"><span class="put">PUT</span></td><td class="m">/api/projects/{id}/dict</td><td>写入字典（text 或 words[]，上限 5000）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/diff</td><td>多项目资产对比矩阵（?ids=&limit=，上限 20000）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/events</td><td>项目事件列表（?agg=0 逐条；?type= 过滤）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/events</td><td>全局事件流（?project_id/?type/?agg/?limit/?offset）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/export</td><td>导出 Excel 台账 v2（?type=domains 仅域名；?format=word Word 报告；?format=json JSON；?person=&unit=&dept= 封面覆盖）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/export/excel</td><td>全部项目合并导出台账 Excel v2</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/export/word</td><td>全部项目合并导出 Word 报告（?person=&unit=&dept=）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/events/export</td><td>事件流导出（?format=json|xlsx）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/projects/{id}/snapshots</td><td>创建资产快照（body {"label":"可选"}，每项目保留 20 份）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/snapshots</td><td>快照列表（新→旧）</td></tr>
+    <tr><td class="m"><span class="del">DELETE</span></td><td class="m">/api/projects/{id}/snapshots/{sid}</td><td>删除单份快照</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/snapshots/diff</td><td>快照对比（?from=旧&to=新 → added/removed/changed）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/projects/{id}/snapshots/diff/export</td><td>快照对比结果导出 Excel</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/report/cover</td><td>封面模板读取（人员/单位/部门）</td></tr>
+    <tr><td class="m"><span class="put">PUT</span></td><td class="m">/api/report/cover</td><td>封面模板保存</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/ws</td><td>WebSocket 实时推送（log/event/scan 三类消息）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/settings</td><td>平台凭据/功能设置读取（31 键）</td></tr>
+    <tr><td class="m"><span class="put">PUT</span></td><td class="m">/api/settings</td><td>设置保存（空值即清除）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/settings/verify</td><td>平台 Key 在线验证（body {"name":"fofa|hunter|quake|zoomeye|censys|shodan|chinaz|securitytrails|virustotal|github|intelx|urlscan|certspotter"}）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/tools</td><td>外部工具列表（真实安装/启用状态）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/tools/download/{name}</td><td>后台下载安装外部工具（subfinder/naabu/httpx/oneforall）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/tools/status</td><td>下载任务状态快照</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/tools/enable/{name}</td><td>启用工具（settings 路径写入）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/tools/detect/{name}</td><td>强制重新检测工具可用性</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/metrics</td><td>Prometheus 指标（会话/X-API-Token/?token= 三种鉴权）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/update/check</td><td>检查 GitHub Release 在线更新</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/update/apply</td><td>下载并热替换更新包</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/update/status</td><td>更新任务状态</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/auth/login</td><td>登录（body {"password"}）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/auth/logout</td><td>登出（清除 Cookie）</td></tr>
+    <tr><td class="m"><span class="post">POST</span></td><td class="m">/api/auth/password</td><td>修改密码（旧会话全部失效）</td></tr>
+    <tr><td class="m"><span class="get">GET</span></td><td class="m">/api/auth/first-password</td><td>首启随机密码一次性读取（读取即删）</td></tr>
+  </table>
+  <div class="muted" style="margin-top:12px">分页参数：limit（默认 200，聚合视图 2000 上限）/ offset。事件去重：默认按域名聚合，?agg=0 逐条。</div>
+</div>
+<script>
+function filter(q) {
+  q = q.toLowerCase();
+  document.querySelectorAll('#routes tr').forEach(function (tr, i) {
+    if (i === 0) return;
+    tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
+}
+</script>
+</body>
+</html>

@@ -18,10 +18,11 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 	tag := q.Get("tag")
 	onlyActive := q.Get("active") != "0"
 	limit := atoi(q.Get("limit"), 200)
+	if limit > 2000 { limit = 2000 } // v6.16.0: bounded to avoid whole-table materialization
 	offset := atoi(q.Get("offset"), 0)
 	// v6.10.0 同图标聚类：?icon=<hash> 过滤持有该 favicon 的资产。
 	if icon := q.Get("icon"); icon != "" {
-		assets, total, err := s.Store.ListAssetsByIcon(pathID(r), icon, limit)
+		assets, total, err := s.Store.ListAssetsByIcon(pathID(r), icon, limit, offset)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -37,6 +38,12 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Get("agg") == "1" {
+		// v6.16.1 fix: limit<=0 bypassed the clamp and materialized up to the
+		// whole 20000-row aggregation window in one response - mirror the icon
+		// branch's coerce-to-default.
+		if limit <= 0 {
+			limit = 200
+		}
 		rows, total, err := s.Store.ListHostAssets(pathID(r), root, host, tag, onlyActive, limit, offset)
 		if err != nil {
 			writeErr(w, 500, err.Error())
