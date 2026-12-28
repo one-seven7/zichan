@@ -35,6 +35,7 @@ zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创�
 - **v6.14 导出模板 v2**：**资产台账 Excel**（六 sheet 精排版：总览指标卡+分布表、明细冻结/筛选/着色、域名聚合、高危发现与处置建议、证书临期预警、变动事件；替换旧「汇总+按根域分页」）与**资产测绘报告 Word**（封面/目录/概述统计/工具整理/资产分布/高危发现与处置/证书到期/资产清单，清单按 项目→根域 两级小节）；两者均支持**单项目与全部项目**两种作用域（全项目版各 sheet 带「项目」列、Word 按 6.N 项目分组），新增 GET /api/export/excel 全项目 Excel 导出；Word 版式逐表对齐样稿（8 张表列宽与字号一致，标题字号由 styles.xml 承载：heading1 22pt 加粗 / heading2 黑体 16pt，封面表格上下垂直居中，封面底部单位/部门签署行）
 - **v6.15 封面信息可填写（模板化）**：导出面板（单项目 / 全部项目）新增**人员 / 单位 / 部门**输入框，一键保存为封面模板，下次导出自动带出（GET / PUT `/api/report/cover`）；**Word 报告**封面「人员 / 单位」行与底部「单位 / 部门」签署行接入填写值，**仅域名 Excel** 汇总页同步展示三行（留空与 Word 封面口径一致）；导出链接直接携带填写值（`?person=&unit=&dept=`，优先于已存模板），下载文件与面板输入强一致；修复仅域名汇总页表头覆盖「域名数」行的存量 bug
 - **v6.16.0 修复与加固轮**：修复 CIDR 目标本地扫描恒为零产出、httpx 并发写 map 崩溃、Shodan IP 反查 URL 错误、空轮次误发下线事件、导入探测取消后误判下线、导入行 service 命名与扫描产物不一致（含一次性数据迁移）、探测超时未接 ctx、台账「域名聚合」列错位、事件导出表头丢失、登录锁定改按来源 IP 隔离、**详情页新增「停止扫描」按钮**（手动/定时扫描共用）、Censys/chinaz 响应解析与 Key 验证修复（成功判定大小写/状态码反置）、SecurityTrails 历史 IP 解析修复、Hunter 域名字段修正、设置页「验证此 Key」按钮对双键平台生效、图标筛选可从 UI 清除、聚合视图分页按聚合组切页
+- **v6.17.2 历史数据打包清理**：设置页一键把 180/90/60/30 天前的事件与扫描记录打包为 zip（data/archives/，JSONL 全列 + meta.txt），zip 校验通过后才分块删除原数据（打包失败绝不删数据）；归档可随时下载回查
 - **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
 
 ## 快速开始
@@ -186,6 +187,11 @@ log:
 | GET | `/api/projects/{id}/export` | 导出 Excel（`?type=domains` 仅域名视图含封面三行；`?format=json` JSON；`?format=word` 资产测绘报告 Word v2，含目录页；`?person=&unit=&dept=` 封面信息覆盖已存模板） |
 | GET | `/api/export/excel` | 全部项目合并导出资产台账 Excel v2（六 sheet，多项目带「项目」列与按项目统计） |
 | GET | `/api/export/word` | 全部项目合并导出资产测绘报告 Word v2（封面/目录/概述/清单按 项目→根域 两级小节；`?person=&unit=&dept=` 封面信息覆盖已存模板） |
+| POST | `/api/data/archive` | 历史数据打包清理（body `{"days":180\|90\|60\|30}`，归档到 data/archives/ 后分块删除） |
+| GET | `/api/data/archive/preview` | 归档统计（`?days=N`，返回可归档的事件/扫描记录条数） |
+| GET | `/api/data/archives` | 归档文件列表（名称/大小/时间） |
+| GET | `/api/data/archives/{name}` | 下载归档 zip（含 events.jsonl / runs.jsonl / meta.txt） |
+| DELETE | `/api/data/archives/{name}` | 删除归档文件 |
 | GET / PUT | `/api/report/cover` | 封面模板读写（人员/单位/部门，导出面板保存、下次导出自动带出） |
 | GET | `/api/events` | 全局事件流，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
 | GET | `/api/ws` | WebSocket 实时进度推送 |

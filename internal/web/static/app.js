@@ -461,6 +461,23 @@ async function viewSettings() {
         ${hint('截图依赖外部 httpx（无头浏览器渲染，默认关闭）；敏感信息检测扫描 HTTP 响应体中的密钥/手机号/身份证等（默认关闭）；事件保留天数留空或 0 表示永久保留；端口扫描范围支持 "单端口,起-止" 混合写法（如 80,443,8000-8100），填 1-65535 全端口扫描最全面但耗时成倍增加，留空用内置约 160 个常用端口；DNS 字典按「内置系统字典 → 数据目录 dict_subdomains_custom.txt → 项目字典」顺序扫描（项目字典在各项目里维护，导入资产时子域前缀自动提取进字典，所有资产收集完后统一去重）。')}
         ${renderFields('系统功能')}
         ${saveBar}
+        <div style="margin-top:22px;border-top:1px solid var(--border);padding-top:14px" id="dataPanel">
+          <h3 style="margin-top:0">历史数据管理</h3>
+          <p class="muted" style="margin:6px 0">把指定天数之前的事件与扫描记录打包为 zip 存到 <code>data/archives/</code>，校验通过后自动清理原数据（打包失败绝不删数据）。归档可随时下载回查。</p>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="dataDays" class="input" style="width:auto">
+              <option value="180">180 天前</option>
+              <option value="90">90 天前</option>
+              <option value="60">60 天前</option>
+              <option value="30">30 天前</option>
+            </select>
+            <button type="button" class="btn" onclick="return dataPreview()">统计</button>
+            <button type="button" class="btn" onclick="return dataArchiveRun()">打包并清理</button>
+            <span id="dataStat" class="muted"></span>
+          </div>
+          <h3 style="margin-bottom:6px">归档文件</h3>
+          <div id="archiveList" class="muted">加载中…</div>
+        </div>
       </div>
     </form>
     <div class="spane" data-pane="update" hidden id="updatePanel">
@@ -479,6 +496,68 @@ async function viewSettings() {
   </div>`;
   renderTools();
   renderUpdate();
+  loadArchives();
+}
+
+/* dataPreview 统计所选天数前的可归档数据量（无副作用）。 */
+async function dataPreview() {
+  const days = document.getElementById('dataDays').value;
+  const out = document.getElementById('dataStat');
+  try {
+    const r = await api(`/api/data/archive/preview?days=${days}`);
+    out.textContent = `事件 ${r.events || 0} 条 / 扫描记录 ${r.runs || 0} 条可归档`;
+  } catch (e) {
+    out.textContent = '';
+    toast('统计失败: ' + e.message);
+  }
+}
+
+/* dataArchiveRun 打包并清理：二次确认后执行，成功刷新归档列表。 */
+async function dataArchiveRun() {
+  const days = document.getElementById('dataDays').value;
+  if (!confirm(`将把 ${days} 天前的事件与扫描记录打包为 zip 并从数据库清理，\n强烈建议先下载已有归档确认可用。继续？`)) return false;
+  try {
+    const r = await api('/api/data/archive', { method: 'POST', body: JSON.stringify({ days: Number(days) }) });
+    toast(`已归档：事件 ${r.events || 0} 条、扫描记录 ${r.runs || 0} 条 → ${r.file}`);
+    loadArchives();
+  } catch (e) {
+    toast('归档失败: ' + e.message);
+  }
+  return false;
+}
+
+/* loadArchives 拉取归档文件列表（data/archives/）。 */
+async function loadArchives() {
+  const box = document.getElementById('archiveList');
+  if (!box) return;
+  try {
+    const r = await api('/api/data/archives');
+    const items = r.items || [];
+    if (!items.length) { box.textContent = '暂无归档文件'; return; }
+    box.innerHTML = items.map((a) => {
+      const kb = a.size > 1048576 ? (a.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(a.size / 1024)) + ' KB';
+      return `<div style="display:flex;gap:10px;align-items:center;padding:4px 0">
+        <span style="flex:1">${esc(a.name)} <span class="muted">（${esc(a.mtime)}，${kb}）</span></span>
+        <a class="btn small" href="/api/data/archives/${encodeURIComponent(a.name)}" download>下载</a>
+        <button type="button" class="btn small" onclick="return deleteArchive('${esc(a.name)}')">删除</button>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    box.textContent = '加载失败: ' + e.message;
+  }
+}
+
+/* deleteArchive 删除单个归档文件（二次确认）。 */
+async function deleteArchive(name) {
+  if (!confirm('删除归档文件 ' + name + '？删除后不可恢复。')) return false;
+  try {
+    await api('/api/data/archives/' + encodeURIComponent(name), { method: 'DELETE' });
+    toast('已删除');
+    loadArchives();
+  } catch (e) {
+    toast('删除失败: ' + e.message);
+  }
+  return false;
 }
 
 /* switchSetTab 切换设置页分类：仅切换可见性，所有输入仍在同一 form（后端 PUT 空值=清除，分 form 会误清其他分类）。 */

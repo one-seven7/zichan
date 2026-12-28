@@ -94,6 +94,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}/snapshots/diff", s.handleSnapshotDiff)        // v6.17.0 快照对比
 	mux.HandleFunc("GET /api/projects/{id}/snapshots/diff/export", s.handleSnapshotDiffExport) // v6.17.0 对比导出
 	mux.HandleFunc("GET /api/export/excel", s.handleExportAllExcel) // v6.14 全部项目资产台账 Excel
+	mux.HandleFunc("POST /api/data/archive", s.handleDataArchive)             // v6.17.2 历史数据打包清理
+	mux.HandleFunc("GET /api/data/archive/preview", s.handleDataArchivePreview) // v6.17.2 归档统计
+	mux.HandleFunc("GET /api/data/archives", s.handleArchiveList)             // v6.17.2 归档列表
+	mux.HandleFunc("GET /api/data/archives/{name}", s.handleArchiveDownload)  // v6.17.2 归档下载
+	mux.HandleFunc("DELETE /api/data/archives/{name}", s.handleArchiveDelete) // v6.17.2 归档删除
 	mux.HandleFunc("GET /api/export/word", s.handleExportAllWord) // v6.13.0 全部项目 Word 整备报告
 	mux.HandleFunc("GET /api/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/events/export", s.handleEventsExport)
