@@ -432,6 +432,14 @@ func (s *Store) ListHostAssets(projectID, root, q, tag string, onlyActive bool, 
 		if a.Server != "" {
 			g.Servers = dedupAppend(g.Servers, a.Server)
 		}
+		// v6.17.2: 敏感信息/暴露面命中并入聚合行（此前只带主记录值，组内其他成员
+		// 的命中在聚合视图不可见）——首个非空语义与 Title/Server 一致。
+		if g.Leaks == "" {
+			g.Leaks = a.Leaks
+		}
+		if g.Exposure == "" {
+			g.Exposure = a.Exposure
+		}
 		// 指纹 / 截图取组内首个非空；标签归组去重；备注取首个非空。
 		if g.Fingerprint == "" {
 			g.Fingerprint = a.Fingerprint

@@ -55,6 +55,18 @@ function screenshotCell(a) {
   return `<a class="link host-act" title="查看截图" target="_blank" href="/screenshots/${esc(a.screenshot)}">📷</a>`;
 }
 
+/* hitBadges 敏感信息/高危暴露面命中徽章（v6.17.2：此前命中只在事件页与导出可见，
+   资产界面完全看不到）。红标复用 .tag removed 样式，悬停显示命中条数。 */
+function hitBadges(a) {
+  let nl = 0, ne = 0;
+  try { nl = JSON.parse(a.leaks || '[]').length; } catch {}
+  try { ne = JSON.parse(a.exposure || '[]').length; } catch {}
+  let html = '';
+  if (nl) html += `<span class="tag removed" title="敏感信息命中 ${nl} 条，点击域名查看明细">敏感</span> `;
+  if (ne) html += `<span class="tag removed" title="高危暴露面命中 ${ne} 条，点击域名查看明细">暴露</span>`;
+  return html ? ' ' + html : '';
+}
+
 /* tagsCell 标签单元格：标签串渲染 + 编辑按钮。aid 取聚合主记录或明细行 ID。 */
 function tagsCell(a, isAgg) {
   const tags = isAgg ? (a.tags || []).join(',') : (a.tags || '');
@@ -128,7 +140,7 @@ async function renderDetail(id, q, root) {
   let rows;
   if (agg) {
     rows = items.map((a) => `<tr class="${changeRowClass(a.last_change_type)}">
-      <td class="mono" title="${esc(a.host || a.ip || '')}"><span class="host-line">${hostLink(a)} ${screenshotCell(a)}</span></td>
+      <td class="mono" title="${esc(a.host || a.ip || '')}"><span class="host-line">${hostLink(a)} ${screenshotCell(a)}${hitBadges(a)}</span></td>
       <td class="mono">${joinSlice(a.ips, 3)}</td>
       <td>${joinSlice(a.ports, 6, ',')}</td>
       <td>${joinSlice(a.services, 3)}</td>
@@ -146,7 +158,7 @@ async function renderDetail(id, q, root) {
     </tr>`).join('');
   } else {
     rows = items.map((a) => `<tr class="${changeRowClass(a.last_change_type)}">
-      <td class="mono" title="${esc(a.host || a.ip || '')}"><span class="host-line">${hostLink(a)} ${screenshotCell(a)}</span></td>
+      <td class="mono" title="${esc(a.host || a.ip || '')}"><span class="host-line">${hostLink(a)} ${screenshotCell(a)}${hitBadges(a)}</span></td>
       <td class="mono">${esc(a.ip) || '-'}</td>
       <td>${a.port || '-'}</td>
       <td>${esc(a.service) || '-'}</td>
@@ -382,7 +394,9 @@ function renderHostDetail(host, d) {
   const fps = uniq((x) => x.fingerprint);
   const tags = [...new Set(rows.flatMap((x) => (x.tags || '').split(',')).map((s) => s.trim()).filter(Boolean))];
   const notes = uniq((x) => x.note);
-  const leaks = [...new Set(rows.flatMap((x) => (x.leaks || '').split(',')).map((s) => s.trim()).filter(Boolean))];
+  // v6.17.2 fix: leaks is a JSON array [{rule,match,excerpt}] - the old
+  // comma-split produced mangled JSON fragments in the modal.
+  const leakRows = (() => { const seen = {}; const out = []; rows.flatMap((x) => { try { return JSON.parse(x.leaks || '[]'); } catch { return []; } }).forEach((l) => { const k = (l.rule || '') + '|' + (l.excerpt || l.match || ''); if (!seen[k]) { seen[k] = 1; out.push(l); } }); return out; })();
   // v6.7.0 新增汇总项：技术栈 / TLS 证书 / 暴露面 / favicon hash
   const techs = [...new Set(rows.flatMap((x) => (x.tech || '').split(',')).map((s) => s.trim()).filter(Boolean))];
   const tlsIssuers = [...new Set(rows.map((x) => x.tls_issuer || '').filter(Boolean))];
@@ -444,7 +458,7 @@ function renderHostDetail(host, d) {
         ${detailKV('指纹', fps.map(esc).join('<br>') || '-')}
         ${detailKV('标签', tags.map((t) => `<span class="tag cdn">${esc(t)}</span>`).join(' ') || '-')}
         ${detailKV('备注', notes.map(esc).join('<br>') || '-')}
-        ${detailKV('敏感信息', leaks.map(esc).join('<br>') || '-')}
+        ${detailKV('敏感信息' + (leakRows.length ? `（${leakRows.length}）` : ''), leakRows.map((l) => `<div style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(String(l.excerpt || l.match || '').slice(0, 300))}">⚠ ${esc(l.rule || '敏感规则')}：${esc(String(l.excerpt || l.match || '').slice(0, 120))}</div>`).join('') || '-')}
         ${detailKV('技术栈', techs.map((t) => `<span class="tag cdn">${esc(t)}</span>`).join(' ') || '-')}
         ${detailKV('TLS 颁发者', tlsIssuers.map(esc).join('<br>') || '-')}
         ${detailKV('证书有效期', tlsNA ? `<span ${tlsSoon ? 'style="color:var(--red)"' : ''}>${fmtTime(tlsNA)}${tlsSoon ? '（30 天内到期）' : ''}</span>` : '-')}
