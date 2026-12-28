@@ -342,6 +342,11 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 		"securitytrails_key", "github_token", "virustotal_key",
 		collect.SetScreenshotEnable, collect.SetSensitiveEnable,
 		"exposure_enabled", "recursive_subdomain",
+		// v6.17.3 fix: ddg_enabled (source.go gate) and path_dict (exposure.go
+		// loadPathDict) both read opt.Tools but were never passed through - the
+		// two settings were accepted by the whitelist and rendered in the UI,
+		// yet had zero effect on scans.
+		"ddg_enabled", "path_dict",
 	} {
 		if v := setting(k); v != "" {
 			opt.Tools[k] = v

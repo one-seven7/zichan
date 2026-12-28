@@ -394,7 +394,7 @@ const SETTING_FIELDS = [
   { name: 'alert_quiet_hours', label: '静默时段（如 23:00-08:00，空=关；时段内事件只落库不推送）', section: '系统功能', type: 'text' },
   { name: 'path_dict', label: '路径字典（逗号/换行分隔，如 /admin 或 /admin::关键词；配合高危暴露面开关使用，≤50 条）', section: '系统功能', type: 'text' },
   { name: 'report_logo', label: 'Word 封面 Logo（PNG data URL，形如 data:image/png;base64,...，≤512KB，空=不嵌入）', section: '系统功能', type: 'text' },
-  { name: 'ddg_enabled', label: 'DuckDuckGo 子域源（1=启用，补充被动子域收集）', section: '系统功能', type: 'text' },
+  { name: 'ddg_enabled', label: '启用 DuckDuckGo 子域源（补充被动子域收集，匿名可用、最佳努力型）', section: '系统功能', type: 'checkbox' },
   { name: 'api_token', label: 'API Token（程序化调用凭证，请求头 X-API-Token；空 = 禁用）', section: '系统功能', type: 'text' },
   { name: 'max_concurrent_scans', label: '全局并发扫描上限（0 = 不限制）', section: '系统功能', type: 'text', ph: '例：3——超过后新扫描排队等待，避免多项目同时扫描打爆资源' },
   { name: 'event_retention_days', label: '事件保留天数（空 = 永久保留）', section: '系统功能', type: 'text' },
