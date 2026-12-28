@@ -202,9 +202,10 @@ type EventGroup struct {
 
 // groupHostExpr 域名分组表达式：新事件取 host 列；旧事件 host 为空时
 // 回退解析 asset_key 首段（pan.baidu.com|1.2.3.4|80 → pan.baidu.com）。
-const groupHostExpr = `CASE WHEN host<>'' THEN host
-	WHEN instr(asset_key,'|')>0 THEN substr(asset_key,1,instr(asset_key,'|')-1)
-	ELSE asset_key END`
+// groupHostExpr 域名分组表达式：host 列。v6.17.1 起事件 host 列已在启动迁移中
+// 从 asset_key 一次性回填（event_host_backfill_v1），不再需要 CASE 回退路径，
+// 分组可走 (project_id, host, id) 覆盖索引（400k 事件全局分组 9.2s → 毫秒级）。
+const groupHostExpr = `host`
 
 // ListEventGroups 按项目+域名分组聚合事件：同一域名（同项目）一行，
 // IP / 端口 / 详情合并为数组，按组内最近事件倒序分页。

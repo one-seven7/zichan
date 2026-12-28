@@ -20,6 +20,14 @@ function exportMenu(id, name) {
 
 async function viewProjects() {
   const seq = renderSeq; // v6.16.0 fix: stale slow response must not overwrite a newer view
+  // v6.17.1: 骨架即时渲染——项目页壳（工具栏按钮不依赖数据）先画出，
+  // 列表数据到达后填充，大数据量下不再白屏等待。
+  app.innerHTML = `
+  <div class="toolbar"><h2 style="margin:0">项目</h2><span class="muted">…</span>
+    <span style="flex:1"></span>
+    <button class="btn" onclick="showExportAllPanel()">导出全部</button>
+    <button class="btn primary" onclick="showProjectForm()">+ 新建项目</button></div>
+  <div class="empty">加载中…</div>`;
   const list = await api('/api/projects');
   if (seq !== renderSeq) return;
   app.innerHTML = `

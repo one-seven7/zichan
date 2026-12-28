@@ -195,6 +195,19 @@ async function coverExportAll(kind) {
 /* ---------- 仪表盘 ---------- */
 async function viewDashboard() {
   const seq = renderSeq; // v6.6.1：慢响应不覆盖新切换的视图
+  // v6.17.1: 骨架即时渲染——大数据量下后端聚合需数百毫秒，先画出页面壳与
+  // 加载占位（复用 .empty 类），数据到达后再整体填充，消除「点了几秒没反应」。
+  app.innerHTML = `
+  <h2>仪表盘</h2>
+  <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+    <button class="btn small primary" onclick="scanAll()">🚀 扫描全部项目</button></div>
+  <div class="cards">
+    <div class="card"><div class="num">-</div><div class="label">项目数</div></div>
+    <div class="card"><div class="num">-</div><div class="label">在线资产（域名）</div></div>
+    <div class="card"><div class="num">-</div><div class="label">今日变动</div></div>
+    <div class="card"><div class="num">-</div><div class="label">今日扫描</div></div>
+  </div>
+  <div class="empty">加载中…</div>`;
   const d = await api('/api/dashboard');
   if (seq !== renderSeq) return;
   const maxScans = Math.max(1, ...d.work_stats.map((w) => w.scans));
@@ -286,6 +299,23 @@ async function viewEvents(type) {
   eventsFilter.type = type;
   const seq = renderSeq;
   const agg = eventsFilter.agg !== false;
+  // v6.17.1: 骨架即时渲染——工具栏静态部分（类型筛选/视图切换/导出按钮）与
+  // 加载占位先画出，事件表数据到达后整体填充（全局聚合在 40 万事件上原本
+  // 数秒才出页面）。
+  const opts = ['', 'exposure', 'tls_expiry', 'domain_expiry', 'content_changed', 'first_seen', 'removed', 'changed', 'back', 'sensitive', 'manual'];
+  const typeLabel = { exposure: '暴露面', tls_expiry: '证书临期', domain_expiry: '域名临期', content_changed: '内容变化', first_seen: '新增', removed: '下线', changed: '变更', back: '上线', sensitive: '敏感信息', manual: '手动删除' };
+  app.innerHTML = `<h2>变动事件</h2>
+  <div class="toolbar">
+    <select id="projSel" onchange="filterEventsByProject(this.value)">
+      <option value="">全部项目</option>
+    </select>
+    <select id="typeSel" onchange="viewEvents(this.value).catch((e) => toast('加载失败: ' + e.message, true))">
+      ${opts.map((t) => `<option value="${t}" ${t === type ? 'selected' : ''}>${t === '' ? '全部类型' : (typeLabel[t] || t)}</option>`).join('')}
+    </select>
+    <button class="btn small" onclick="toggleEventsView()">${agg ? '切到明细' : '切到域名聚合'}</button>
+    <button class="btn small" onclick="exportEvents()">导出事件</button>
+    <span class="muted">加载中…</span></div>
+  <div class="panel" style="padding:0"><div class="empty">加载中…</div></div>`;
   const params = new URLSearchParams({ limit: '200' });
   if (type) params.set('type', type);
   if (!agg) params.set('agg', '0');
@@ -294,8 +324,6 @@ async function viewEvents(type) {
   if (seq !== renderSeq) return; // v6.6.1：快速切换筛选时旧响应不覆盖新筛选结果
   const names = {};
   for (const p of projects) names[p.id] = p.name;
-  const opts = ['', 'exposure', 'tls_expiry', 'domain_expiry', 'content_changed', 'first_seen', 'removed', 'changed', 'back', 'sensitive', 'manual'];
-  const typeLabel = { exposure: '暴露面', tls_expiry: '证书临期', domain_expiry: '域名临期', content_changed: '内容变化', first_seen: '新增', removed: '下线', changed: '变更', back: '上线', sensitive: '敏感信息', manual: '手动删除' };
   const table = agg ? eventGroupsTable(data.items, names) : eventsTableFlat(data.items, names);
   app.innerHTML = `<h2>变动事件</h2>
   <div class="toolbar">

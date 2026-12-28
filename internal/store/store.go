@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	_ "modernc.org/sqlite" // 纯 Go SQLite 驱动
 )
@@ -141,11 +143,21 @@ var postSchema = []string{
 	// HasRecentEvent scans the project's event window once per qualifying asset.
 	`CREATE INDEX IF NOT EXISTS idx_assets_proj_active ON assets(project_id, removed_at, last_seen_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_events_proj_key ON asset_events(project_id, type, asset_key)`,
+	// v6.17.1: dashboard / events-page hot paths - GetDashboard ran two full-table
+	// scans over active assets + a full LIKE scan over the whole events table;
+	// ListEventGroups GROUP BYs the whole events table (9.2s @ 400k events).
+	`CREATE INDEX IF NOT EXISTS idx_assets_active_root_host ON assets(root, host) WHERE removed_at IS NULL AND root<>'' AND host<>''`,
+	`CREATE INDEX IF NOT EXISTS idx_events_created ON asset_events(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_events_proj_host_id ON asset_events(project_id, host, id)`,
 }
 
 // Store 封装数据库连接与所有持久化操作。
 type Store struct {
 	db *sql.DB
+	// v6.17.1: dashboard 5s TTL cache (dashMu guards dashAt/dashData).
+	dashMu   sync.Mutex
+	dashAt   time.Time
+	dashData *Dashboard
 }
 
 // Open 打开（必要时创建）数据库并完成 schema 迁移。
@@ -189,7 +201,30 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("执行 post schema 失败: %w (stmt=%s)", err, trunc(stmt, 80))
 		}
 	}
+	if err := s.backfillEventHosts(); err != nil {
+		return err
+	}
+	// v6.17.1: 让规划器认识新索引（ANALYZE 只更新统计，不动数据）。
+	if _, err := s.db.Exec(`ANALYZE`); err != nil {
+		return fmt.Errorf("ANALYZE 失败: %w", err)
+	}
 	return nil
+}
+
+// backfillEventHosts 一次性回填：把旧事件的 host 列从 asset_key 补齐
+// （groupHostExpr 的 CASE 回退路径随之退役，事件分组可走 (project_id, host, id)
+// 覆盖索引——400k 事件的全局分组 9.2s → 索引序扫描）。settings 键幂等。
+func (s *Store) backfillEventHosts() error {
+	if v, _ := s.GetSetting("event_host_backfill_v1"); v == "1" {
+		return nil
+	}
+	if _, err := s.db.Exec(`UPDATE asset_events SET host =
+		CASE WHEN instr(asset_key,'|')>0 THEN substr(asset_key,1,instr(asset_key,'|')-1)
+		ELSE asset_key END
+		WHERE host='' AND asset_key<>''`); err != nil {
+		return fmt.Errorf("回填事件 host 列失败: %w", err)
+	}
+	return s.SetSetting("event_host_backfill_v1", "1")
 }
 
 // migrateColumns 增量加列（列已存在时跳过，重复重启安全）。

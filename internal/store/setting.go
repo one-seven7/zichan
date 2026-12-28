@@ -155,17 +155,30 @@ type HostCount struct {
 
 // GetDashboard 读取仪表盘数据。
 func (s *Store) GetDashboard() (*Dashboard, error) {
+	// v6.17.1: 5s TTL 缓存——仪表盘聚合在 15 万资产 + 40 万事件上原本 5.7s，
+	// 索引后仍需数百毫秒；自动刷新与连续点击直接命中缓存。
+	s.dashMu.Lock()
+	if s.dashAt.After(time.Now().Add(-5 * time.Second)) && s.dashData != nil {
+		d := s.dashData
+		s.dashMu.Unlock()
+		return d, nil
+	}
+	s.dashMu.Unlock()
+
 	d := &Dashboard{TopHosts: []HostCount{}, RunningNow: []string{}}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&d.Projects); err != nil {
 		return nil, err
 	}
+	// v6.17.1: 走部分覆盖索引 idx_assets_active_root_host（原为全表扫）。
 	if err := s.db.QueryRow(`SELECT COUNT(DISTINCT host) FROM assets WHERE removed_at IS NULL AND root<>'' AND host<>''`).Scan(&d.ActiveAssets); err != nil {
 		return nil, err
 	}
 	// 仪表盘口径统一为「域名数」：在线资产 = 在线去重域名数，Top 目标 = 根域下去重域名数。
 	d.ActiveHosts = d.ActiveAssets
 	today := time.Now().Format("2006-01-02")
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM asset_events WHERE created_at LIKE ?`, today+"%").Scan(&d.TodayEvents)
+	// v6.17.1: LIKE 全表扫 → 范围比较，走 idx_events_created。
+	tomorrow := time.Now().AddDate(0, 0, 1).Format("2006-01-02")
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM asset_events WHERE created_at>=? AND created_at<?`, today+"T00:00:00", tomorrow+"T00:00:00").Scan(&d.TodayEvents)
 	_ = s.db.QueryRow(`SELECT IFNULL(SUM(scans),0) FROM work_stats WHERE date=?`, today).Scan(&d.TodayScans)
 	rows, err := s.db.Query(`SELECT root, COUNT(DISTINCT host) c FROM assets WHERE removed_at IS NULL AND root<>'' AND host<>'' GROUP BY root ORDER BY c DESC LIMIT 10`)
 	if err != nil {
@@ -212,5 +225,10 @@ func (s *Store) GetDashboard() (*Dashboard, error) {
 			d.RunningNow = append(d.RunningNow, p.Name)
 		}
 	}
+	// v6.17.1: fill the 5s TTL cache before returning.
+	s.dashMu.Lock()
+	s.dashAt = time.Now()
+	s.dashData = d
+	s.dashMu.Unlock()
 	return d, nil
 }
