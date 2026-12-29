@@ -36,6 +36,10 @@ zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创�
 - **v6.15 封面信息可填写（模板化）**：导出面板（单项目 / 全部项目）新增**人员 / 单位 / 部门**输入框，一键保存为封面模板，下次导出自动带出（GET / PUT `/api/report/cover`）；**Word 报告**封面「人员 / 单位」行与底部「单位 / 部门」签署行接入填写值，**仅域名 Excel** 汇总页同步展示三行（留空与 Word 封面口径一致）；导出链接直接携带填写值（`?person=&unit=&dept=`，优先于已存模板），下载文件与面板输入强一致；修复仅域名汇总页表头覆盖「域名数」行的存量 bug
 - **v6.16.0 修复与加固轮**：修复 CIDR 目标本地扫描恒为零产出、httpx 并发写 map 崩溃、Shodan IP 反查 URL 错误、空轮次误发下线事件、导入探测取消后误判下线、导入行 service 命名与扫描产物不一致（含一次性数据迁移）、探测超时未接 ctx、台账「域名聚合」列错位、事件导出表头丢失、登录锁定改按来源 IP 隔离、**详情页新增「停止扫描」按钮**（手动/定时扫描共用）、Censys/chinaz 响应解析与 Key 验证修复（成功判定大小写/状态码反置）、SecurityTrails 历史 IP 解析修复、Hunter 域名字段修正、设置页「验证此 Key」按钮对双键平台生效、图标筛选可从 UI 清除、聚合视图分页按聚合组切页
 - **v6.17.2 历史数据打包清理**：设置页一键把 180/90/60/30 天前的事件与扫描记录打包为 zip（data/archives/，JSONL 全列 + meta.txt），zip 校验通过后才分块删除原数据（打包失败绝不删数据）；归档可随时下载回查
+- **v6.17.0 监控功能包**：**告警降噪**（抖动抑制窗口 / 静默时段 / 同根域超 3 条合并摘要推送）、**资产快照对比**（任意两时点全量 diff：新增/下线/变更，详情页快照面板 + Excel 导出，保留最近 20 份）、**子域名接管检测**（CNAME 指向 GitHub Pages/S3/Azure/CloudFront 等 16 种可接管服务且返回悬空页特征，命中记入高危发现）、**ASN 归属**（Team Cymru 免费查询，资产详情展示）、**cron 计划任务**（项目级 cron 表达式，与固定间隔互斥）、**Prometheus /metrics**（支持 `?token=` 接 Grafana）、**/docs API 文档页**（49 条路由）、**路径字典探测**（`path_dict`，基线对比保守判定）、**Word 封面 Logo**（PNG data URL，不设置时输出与旧版逐字节一致）、**DuckDuckGo 子域源**（`ddg_enabled`）
+- **v6.17.1 大数据量性能优化**：仪表盘 5.65s→0.50s（15 万资产+40 万事件基准实测，连续点击命中 5s 缓存）、变动事件全局分组 9.24s→0.21s（事件 host 列启动回填 + 三个新索引）、今日事件 LIKE 全扫改范围比较、前端三视图（仪表盘/项目/变动事件）骨架即时渲染；首次启动自动建索引与 ANALYZE，无需手工动数据库
+- **v6.17.3 命中展示补全**：资产列表命中主机红色「敏感/暴露」徽章（悬停命中数）、修复详情弹窗敏感信息解析（JSON 数组此前被当逗号串拆成乱码碎片）、聚合视图并入组内成员命中
+- **v6.17.4 设置功能全量审计**：36 键三方对账（白名单/前端/消费点）+ 全键回写冒烟；修复 `ddg_enabled` 与 `path_dict` 死设置（引擎透传遗漏，此前配置不生效）
 - **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
 
 ## 快速开始
@@ -152,7 +156,14 @@ log:
 | `exposure_enabled` | 高危暴露面探测开关（Actuator/Druid/Nacos/.git 等常见未授权入口，命中记 exposure 事件，默认关） |
 | `recursive_subdomain` | 递归子域发现开关（对发现的子域再过 crt.sh 一层，默认关；扫描耗时增加约 1-3 分钟/目标） |
 | `webhook_url` / `webhook_secret` | 事件 Webhook 通知地址（资产变动/扫描状态实时 POST）与可选签名头 `X-Zichan-Secret` |
-| `max_concurrent_scans` | 全局并发扫描上限（0 = 不限制；超出的扫描排队等待） |
+| `max_concurrent_scans` / `scan_target_concurrency` | 全局并发扫描上限（0 = 不限制）/ 单项目多目标并行度（默认 3） |
+| `api_token` | 程序化调用 Token（空 = 禁用；请求头 `X-API-Token`，`/metrics` 亦可 `?token=`） |
+| `webhook_ignore` | Webhook 噪音过滤（逗号分隔关键词，项目名/消息命中即不推送） |
+| `alert_flap_dedup_min` / `alert_quiet_hours` | 告警降噪：事件抖动抑制窗口（分钟，0=关）/ 静默时段（如 23:00-08:00，窗口内只落库不推送） |
+| `path_dict` | 路径字典探测（逗号/换行分隔，`/admin` 或 `/admin::关键词`，≤50 条；配合 `exposure_enabled`） |
+| `ddg_enabled` | DuckDuckGo 子域源开关（1=启用，被动子域收集补充） |
+| `report_logo` | Word 封面 Logo（PNG data URL，≤512KB，空 = 不嵌入） |
+| `report_person` / `report_unit` / `report_dept` | 封面模板（人员/单位/部门，导出面板保存、下次导出自动带出） |
 
 除设置页表单外，DNS 爆破字典按「**内置系统字典 → 数据目录自定义文件 → 项目字典**」顺序扫描（所有资产收集完后统一去重）：① 在**数据目录**（数据库所在目录，默认 `data/`，容器内 `/app/data`）放一个 `dict_subdomains_custom.txt`（每行一个词条，支持 `#` 注释），无需重启即时生效；② **项目字典**在各项目里维护（项目详情「批量导入」弹窗内「编辑项目字典」入口，或 `GET/PUT /api/projects/{id}/dict`），导入资产时子域前缀会**自动提取**进字典（逐级剥离，适配三 / 四 / 五级等任意层级域名，如 `a.b.example.com` → `a.b.example.com` / `a.b.example` / `a.b` / `a`），重扫时叠加在系统字典之后一起扫。
 
@@ -192,6 +203,13 @@ log:
 | GET | `/api/data/archives` | 归档文件列表（名称/大小/时间） |
 | GET | `/api/data/archives/{name}` | 下载归档 zip（含 events.jsonl / runs.jsonl / meta.txt） |
 | DELETE | `/api/data/archives/{name}` | 删除归档文件 |
+| POST | `/api/projects/{id}/snapshots` | 创建资产快照（body `{"label":"..."}` 可空；保留最近 20 份自动淘汰） |
+| GET | `/api/projects/{id}/snapshots` | 快照列表（新→旧，不含数据体） |
+| DELETE | `/api/projects/{id}/snapshots/{sid}` | 删除单份快照 |
+| GET | `/api/projects/{id}/snapshots/diff` | 两快照对比（`?from=旧&to=新`，返回新增/下线/变更三列表） |
+| GET | `/api/projects/{id}/snapshots/diff/export` | 对比结果导出 Excel |
+| GET | `/metrics` | Prometheus 指标（会话 Cookie 或 `?token=<api_token>`） |
+| GET | `/docs` | API 接口文档页（全部路由与方法说明） |
 | GET / PUT | `/api/report/cover` | 封面模板读写（人员/单位/部门，导出面板保存、下次导出自动带出） |
 | GET | `/api/events` | 全局事件流，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
 | GET | `/api/ws` | WebSocket 实时进度推送 |
