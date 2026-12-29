@@ -13,7 +13,7 @@ import (
 
 // FromProjectJSON 项目全部资产（含已下线）序列化为 JSON。
 func FromProjectJSON(st *store.Store, proj *model.Project) ([]byte, error) {
-	assets, _, err := st.ListAssets(proj.ID, "", "", "", false, 1000000, 0)
+	assets, _, err := st.ListAssets(proj.ID, "", "", "", "", false, 1000000, 0)
 	if err != nil {
 		return nil, err
 	}

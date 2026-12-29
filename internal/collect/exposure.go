@@ -78,6 +78,9 @@ func ApplyExposureScan(ctx context.Context, assets []*model.Asset, opt Options) 
 	// v6.17.0: settings-driven extra path dictionary (path_dict) - loaded once,
 	// probed after the builtin rules with a conservative baseline comparison.
 	dictRules := loadPathDict(opt)
+	// v6.18.0: 外置规则库（data/rules/exposure.json）——文件缺失回退内置 Go 规则，
+	// 存在则在内置规则之后追加探测；每次扫描重新加载（保存即生效）。
+	extRules := LoadExposureRules(opt.RulesPath, opt)
 	sem := make(chan struct{}, maxInt(1, opt.HTTPConcurrency))
 	var wg sync.WaitGroup
 	for _, a := range targets {
@@ -122,9 +125,38 @@ func ApplyExposureScan(ctx context.Context, assets []*model.Asset, opt Options) 
 					continue
 				}
 				if resp.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(string(body)), r.Marker) {
-					hits = append(hits, map[string]string{"path": r.Path, "note": r.Note})
+					hits = append(hits, map[string]string{"path": r.Path, "note": r.Note, "rule": r.Note, "risk": "high"})
 					// v6.10.0：Swagger 命中时解析 API 文档路径清单（cap 30，发现隐藏 API 面）。
 					if strings.Contains(r.Path, "swagger") || strings.Contains(r.Path, "api-docs") {
+						if paths := fetchSwaggerPaths(ctx, client, host, a.Port, a.Scheme); len(paths) > 0 {
+							a.Extra = AppendExtra(a.Extra, "api_paths", paths)
+						}
+					}
+				}
+			}
+			// v6.18.0: 外置规则库探测（在内置规则之后、字典之前）——多断言
+			// （状态码/正文/响应头），403/404 硬排除；命中带 rule/risk 供展示。
+			for _, er := range extRules {
+				for _, p := range er.Paths {
+					select {
+					case <-ctx.Done():
+						if len(hits) > 0 && a.Exposure == "" {
+							if b, e := json.Marshal(hits); e == nil {
+								a.Exposure = string(b)
+							}
+						}
+						return
+					default:
+					}
+					u := a.Scheme + "://" + host + ":" + strconv.Itoa(a.Port) + p
+					st, body, ok := httpProbeMethod(ctx, client, u, er.Method)
+					if !ok {
+						continue
+					}
+					if extRuleHit(er, st, body, nil) {
+						hits = append(hits, map[string]string{"path": p, "note": er.ruleName(), "rule": er.ruleName(), "risk": er.Risk})
+					}
+					if strings.Contains(p, "swagger") || strings.Contains(p, "api-docs") {
 						if paths := fetchSwaggerPaths(ctx, client, host, a.Port, a.Scheme); len(paths) > 0 {
 							a.Extra = AppendExtra(a.Extra, "api_paths", paths)
 						}
@@ -235,7 +267,15 @@ func fetchSwaggerPaths(ctx context.Context, client *http.Client, host string, po
 
 // httpProbe 单次 GET：返回 (状态码, body, ok)（v6.17.0 路径字典探测用）。
 func httpProbe(ctx context.Context, client *http.Client, u string) (int, []byte, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	return httpProbeMethod(ctx, client, u, http.MethodGet)
+}
+
+// httpProbeMethod 单次请求（方法可配，v6.18.0 外置规库用）。
+func httpProbeMethod(ctx context.Context, client *http.Client, u, method string) (int, []byte, bool) {
+	if method == "" {
+		method = http.MethodGet
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, nil)
 	if err != nil {
 		return 0, nil, false
 	}

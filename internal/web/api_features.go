@@ -134,7 +134,7 @@ func (s *Server) handleMultiDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		infos = append(infos, projInfo{id: pid, name: p.Name})
-		assets, _, err := s.Store.ListAssets(pid, "", "", "", true, limit, 0)
+		assets, _, err := s.Store.ListAssets(pid, "", "", "", "", true, limit, 0)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return

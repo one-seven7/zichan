@@ -28,7 +28,7 @@ const maxEventsPerRun = 500
 // 流程：批量拉旧值 → 内存比对 → 批量 upsert（事务）→ 批量标记变动类型（事务）
 // → 批量标记下线（事务）→ 批量写事件（事务）。逐条 SQL 全部替换为分批事务，
 // 大项目入库从 O(N) 次自动提交降为 O(N/200) 次事务提交。
-func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model.Asset) (*diffResult, error) {
+func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model.Asset, portMode string) (*diffResult, error) {
 	res := &diffResult{Total: len(all)}
 	// 新一轮对比开始前清空上轮变动标记，保证标色只反映最近一轮。
 	if err := p.Store.ClearAllChangeTypes(proj.ID); err != nil {
@@ -107,6 +107,10 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 		// 敏感信息泄露：新发现泄露（旧记录无而本轮有）时单独记一条事件，便于事件页检索。
 		if a.Leaks != "" && old.Leaks == "" && !reactivated {
 			putEvent("sensitive", a, "敏感信息泄露 "+displayKey(a)+": "+leakSummary(a.Leaks))
+		}
+		// v6.18.0 源站检测：新检出（旧无新有）记 changed 事件（复用既有类型防膨胀）。
+		if a.OriginIP != "" && old.OriginIP == "" {
+			putEvent("changed", a, "疑似源站 "+displayKey(a)+": "+a.OriginIP+"（"+a.OriginConfidence+"）")
 		}
 		// v6.7.0 暴露面：新命中（旧记录无而本轮有）单独记一条事件。
 		if a.Exposure != "" && old.Exposure == "" && !reactivated {
@@ -210,6 +214,10 @@ func (p *Pipeline) persistAndDiff(proj *model.Project, runID int64, all []*model
 	}
 	p.publishEvents(proj, events, hostRoots)
 	msg := fmt.Sprintf("total=%d added=%d removed=%d changed=%d", res.Total, res.Added, res.Removed, res.Changed)
+	// v6.18.0: 运行摘要记录实际端口扫描模式（connect/naabu）——使漏扫可解释。
+	if portMode != "" {
+		msg = "[portmode:" + portMode + "] " + msg
+	}
 	if emptyRound {
 		msg += "（本轮采集为空，疑似源/网络异常，已跳过下线对比）"
 	}

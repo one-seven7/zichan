@@ -58,7 +58,7 @@ func snapKey(a SnapshotAsset) string {
 // CreateSnapshot 捕获项目当前全量资产为一份快照（含已下线行），超出保留上限
 // 时自动淘汰最旧。
 func (s *Store) CreateSnapshot(projectID, label string) (int64, error) {
-	assets, _, err := s.ListAssets(projectID, "", "", "", false, 100000, 0)
+	assets, _, err := s.ListAssets(projectID, "", "", "", "", false, 100000, 0)
 	if err != nil {
 		return 0, err
 	}

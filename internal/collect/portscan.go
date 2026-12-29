@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -173,15 +174,21 @@ func ScanPorts(ctx context.Context, ip string, ports []int, timeout time.Duratio
 	return open
 }
 
-// dialPort 尝试 TCP connect。
+// dialPort 尝试 TCP connect。v6.18.0: 仅对超时（丢包/被过滤）做一次二次确认——
+// RST 立即拒绝的端口无需重试（connect 模式被 drop 的端口此前会被误判关闭）。
 func dialPort(ctx context.Context, ip string, port int, timeout time.Duration) bool {
 	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
-	if err != nil {
-		return false
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	_, err := d.DialContext(ctx, "tcp", addr)
+	if err == nil {
+		return true
 	}
-	_ = conn.Close()
-	return true
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		_, err = d.DialContext(ctx, "tcp", addr)
+		return err == nil
+	}
+	return false
 }
 
 // dedupPorts 去重并升序排序（sort.Ints，O(n log n)；全端口 65535 个时原冒泡 O(n²) 不可接受）。

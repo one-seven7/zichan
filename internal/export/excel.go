@@ -24,7 +24,7 @@ var domainHeaders = []string{"序号", "域名", "IP", "端口", "服务", "标�
 // 该域名的全部 IP / 端口 / 服务合并进同一行（逗号分隔），并按变动状态标色。
 // v6.15：汇总 sheet 接入封面模板（人员/单位/部门，导出面板填写或已存模板）。
 func FromProjectDomains(st *store.Store, proj *model.Project, person, unit, dept string) (*excelize.File, error) {
-	assets, _, err := st.ListAssets(proj.ID, "", "", "", false, 1000000, 0)
+	assets, _, err := st.ListAssets(proj.ID, "", "", "", "", false, 1000000, 0)
 	if err != nil {
 		return nil, err
 	}

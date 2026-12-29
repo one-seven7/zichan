@@ -54,6 +54,10 @@ type Asset struct {
 	TLSNotAfter *time.Time `json:"tls_not_after,omitempty"` // TLS 证书有效期截止
 	Exposure   string     `json:"exposure"`    // 高危暴露面命中（JSON 数组：[{path,title}]）
 	BodyHash   string     `json:"body_hash"`   // v6.10.0 HTTP 响应体 hash（内容篡改监控）
+	// v6.18.0 CDN 源站检测（多线索打分 + Host/SNI 主动确认，空 = 未检出）：
+	OriginIP         string `json:"origin_ip"`
+	OriginConfidence string `json:"origin_confidence"` // high / medium / low
+	OriginEvidence   string `json:"origin_evidence"`   // JSON 数组（证据条目）
 }
 
 // AssetKey 用于资产去重的业务键。

@@ -80,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/projects/{id}/dict", s.handlePutImportDict)
 	mux.HandleFunc("PUT /api/projects/{id}/assets/{aid}", s.handleUpdateAssetTags)
 	mux.HandleFunc("GET /api/projects/{id}/assets/tags", s.handleListAssetTags)
+	mux.HandleFunc("GET /api/techs", s.handleTechs) // v6.18.0 组件聚合（按组件反查视图）
 	mux.HandleFunc("GET /api/projects/{id}/assets/roots", s.handleProjectRoots)
 	mux.HandleFunc("GET /api/projects/{id}/assets/host/{host}", s.handleHostDetail)
 	mux.HandleFunc("POST /api/projects/{id}/assets/delete", s.handleDeleteAsset)
@@ -88,6 +89,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}/export", s.handleExport)
 	mux.HandleFunc("GET /api/report/cover", s.handleReportCoverGet)
 	mux.HandleFunc("PUT /api/report/cover", s.handleReportCoverSave)
+	mux.HandleFunc("POST /api/projects/{id}/entity-discover", s.handleEntityDiscover)        // v6.18.0 主体发现（候选/确认分级）
+	mux.HandleFunc("GET /api/projects/{id}/candidates", s.handleCandidateList)               // v6.18.0 候选主域列表
+	mux.HandleFunc("POST /api/projects/{id}/candidates/{cid}/confirm", s.handleCandidateConfirm) // v6.18.0 确认候选（追加 targets_raw）
+	mux.HandleFunc("POST /api/projects/{id}/candidates/{cid}/reject", s.handleCandidateReject)   // v6.18.0 拒绝候选
 	mux.HandleFunc("POST /api/projects/{id}/snapshots", s.handleSnapshotCreate)          // v6.17.0 快照对比
 	mux.HandleFunc("GET /api/projects/{id}/snapshots", s.handleSnapshotList)             // v6.17.0 快照列表
 	mux.HandleFunc("DELETE /api/projects/{id}/snapshots/{sid}", s.handleSnapshotDelete)  // v6.17.0 删除快照
@@ -97,6 +102,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/data/archive", s.handleDataArchive)             // v6.17.2 历史数据打包清理
 	mux.HandleFunc("GET /api/data/archive/preview", s.handleDataArchivePreview) // v6.17.2 归档统计
 	mux.HandleFunc("GET /api/data/archives", s.handleArchiveList)             // v6.17.2 归档列表
+	mux.HandleFunc("GET /api/rules/exposure", s.handleRulesGet)               // v6.18.0 暴露面规则库（JSON 文件）
+	mux.HandleFunc("PUT /api/rules/exposure", s.handleRulesPut)               // v6.18.0 保存规则（热加载）
 	mux.HandleFunc("GET /api/data/archives/{name}", s.handleArchiveDownload)  // v6.17.2 归档下载
 	mux.HandleFunc("DELETE /api/data/archives/{name}", s.handleArchiveDelete) // v6.17.2 归档删除
 	mux.HandleFunc("GET /api/export/word", s.handleExportAllWord) // v6.13.0 全部项目 Word 整备报告

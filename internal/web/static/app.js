@@ -395,9 +395,17 @@ const SETTING_FIELDS = [
   { name: 'path_dict', label: '路径字典（逗号/换行分隔，如 /admin 或 /admin::关键词；配合高危暴露面开关使用，≤50 条）', section: '系统功能', type: 'text' },
   { name: 'report_logo', label: 'Word 封面 Logo（PNG data URL，形如 data:image/png;base64,...，≤512KB，空=不嵌入）', section: '系统功能', type: 'text' },
   { name: 'ddg_enabled', label: '启用 DuckDuckGo 子域源（补充被动子域收集，匿名可用、最佳努力型）', section: '系统功能', type: 'checkbox' },
+  { name: 'entity_discovery_enabled', label: '主体发现开关（勾选后项目详情可发起同主体候选主域发现，人工确认后才入扫描）', section: '系统功能', type: 'checkbox' },
+  { name: 'crawl_enabled', label: '站内爬虫（1=启用，从存活 Web 资产有界 BFS 采集 URL，严格同源）', section: '系统功能', type: 'text' },
+  { name: 'crawl_max_depth', label: '爬虫最大深度（默认 2，上限 5）', section: '系统功能', type: 'text' },
+  { name: 'crawl_max_urls', label: '单目标 URL 上限（默认 200，上限 2000）', section: '系统功能', type: 'text' },
+  { name: 'origin_detect_enabled', label: 'CDN 源站检测（1=启用，多线索打分 + Host/SNI 主动确认）', section: '系统功能', type: 'text' },
   { name: 'api_token', label: 'API Token（程序化调用凭证，请求头 X-API-Token；空 = 禁用）', section: '系统功能', type: 'text' },
   { name: 'max_concurrent_scans', label: '全局并发扫描上限（0 = 不限制）', section: '系统功能', type: 'text', ph: '例：3——超过后新扫描排队等待，避免多项目同时扫描打爆资源' },
   { name: 'event_retention_days', label: '事件保留天数（空 = 永久保留）', section: '系统功能', type: 'text' },
+  { name: 'port_scan_mode', label: '端口扫描模式（auto=勾选 naabu 源且可用则用 naabu 否则内置；connect=强制内置；naabu=强制外部不可用回退内置）', section: '系统功能', type: 'text' },
+  { name: 'udp_ports', label: 'UDP 探测端口清单（逗号分隔，空=内置探针全表 53/123/161/137/500/4500/1701/3478/5060/5353/1900；仅列内置探针表内的端口生效）', section: '系统功能', type: 'text' },
+  { name: 'udp_ssdp_probe', label: 'SSDP 探测开关（1=启用 1900 端口单条 M-SEARCH；默认关——SSDP 探测包可能被当放大攻击媒介）', section: '系统功能', type: 'text' },
   { name: 'port_range', label: '端口扫描范围（空 = 内置默认端口表，约 160 端口）', section: '系统功能', type: 'text', ph: '例：80,443,1000-2000；全端口填 1-65535（更全面但耗时成倍增加）' },
 ];
 
@@ -478,6 +486,16 @@ async function viewSettings() {
           <h3 style="margin-bottom:6px">归档文件</h3>
           <div id="archiveList" class="muted">加载中…</div>
         </div>
+        <div style="margin-top:22px;border-top:1px solid var(--border);padding-top:14px" id="rulesPanel">
+          <h3 style="margin-top:0">暴露面规则库（JSON）</h3>
+          <p class="muted" style="margin:6px 0">文件 <code>data/rules/exposure.json</code>，保存即生效（下一轮扫描重新加载，无需重启）。规则字段：id / name / risk(high|medium|low) / paths[] / method / assert{status[], body[], header[]} / enabled——403/404 硬排除，宁漏勿误报；<code>path_dict</code> 保留为仅路径探活的低置信通道。留空保存 = 回退内置规则。下方初始内容为内置模板（内置规则 1:1 翻译 + 高频未授权面补齐）。</p>
+          <textarea id="rulesContent" class="input" rows="12" style="width:100%;font-family:monospace;font-size:12px"></textarea>
+          <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+            <button type="button" class="btn" onclick="return rulesSave()">保存规则（热加载）</button>
+            <button type="button" class="btn" onclick="return rulesReload()">重新加载</button>
+            <span id="rulesStat" class="muted"></span>
+          </div>
+        </div>
       </div>
     </form>
     <div class="spane" data-pane="update" hidden id="updatePanel">
@@ -497,6 +515,7 @@ async function viewSettings() {
   renderTools();
   renderUpdate();
   loadArchives();
+  rulesLoad();
 }
 
 /* dataPreview 统计所选天数前的可归档数据量（无副作用）。 */
@@ -952,3 +971,27 @@ if (document.readyState === 'loading') {
 } else {
   render();
 }
+
+/* rulesLoad/rulesSave/rulesReload 暴露面规则库面板（v6.18.0，file-backed）。
+   规则文件 data/rules/exposure.json；GET 缺失时返回内置模板（template:true）。 */
+async function rulesLoad() {
+  const box = document.getElementById('rulesContent');
+  const stat = document.getElementById('rulesStat');
+  if (!box) return;
+  try {
+    const r = await api('/api/rules/exposure');
+    box.value = r.content || '';
+    if (stat) stat.textContent = r.file ? '当前规则文件已加载（' + (r.content || '').length + ' 字节）' : '规则文件不存在——下方为内置模板，保存后生效';
+  } catch (e) { if (stat) stat.textContent = '加载失败: ' + e.message; }
+}
+
+async function rulesSave() {
+  const stat = document.getElementById('rulesStat');
+  try {
+    const r = await api('/api/rules/exposure', { method: 'PUT', body: JSON.stringify({ content: document.getElementById('rulesContent').value }) });
+    if (r.removed) { stat.textContent = '已删除规则文件——回退内置规则'; }
+    else { stat.textContent = '已保存（' + (r.ok ? 'JSON 校验通过，下一轮扫描生效）' : '未知响应') ; }
+  } catch (e) { stat.textContent = '保存失败: ' + e.message; }
+}
+
+async function rulesReload() { await rulesLoad(); if (document.getElementById('rulesStat')) document.getElementById('rulesStat').textContent = '已重新加载'; }

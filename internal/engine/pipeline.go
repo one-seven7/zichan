@@ -347,6 +347,13 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 		// two settings were accepted by the whitelist and rendered in the UI,
 		// yet had zero effect on scans.
 		"ddg_enabled", "path_dict",
+		// v6.18.0: 端口扫描模式（auto/connect/naabu）——RunPortSources 门控用。
+		"port_scan_mode",
+		// v6.18.0: UDP 扩展——端口清单（udpprobe buildUDPPlan 过滤）与 SSDP 门控。
+		"udp_ports", "udp_ssdp_probe",
+		// v6.18.0 批次C: 站内爬虫（crawler.go StageCrawl 门控与硬边界）与源站检测门控。
+		"crawl_enabled", "crawl_max_depth", "crawl_max_urls",
+		"origin_detect_enabled",
 	} {
 		if v := setting(k); v != "" {
 			opt.Tools[k] = v
@@ -355,6 +362,15 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 	// 截图目录（数据目录下 screenshots/）：开关开启时注入，httpx -screenshot 输出到此。
 	if collect.ScreenshotEnabled(opt) && p.DBPath != "" {
 		opt.ScreenshotDir = collect.EnsureScreenshotDir(filepath.Join(filepath.Dir(p.DBPath), "screenshots"))
+	}
+	// v6.18.0: 暴露面规库文件路径注入（data/rules/exposure.json）。
+	if p.DataDir != "" {
+		opt.RulesPath = filepath.Join(p.DataDir, "rules", "exposure.json")
+	}
+	// v6.18.0: 端口扫描模式归一（nmap 旧值兼容视同 auto）。
+	portMode := strings.ToLower(strings.TrimSpace(setting("port_scan_mode")))
+	if portMode != "connect" && portMode != "naabu" {
+		portMode = "auto"
 	}
 	toolCalls := 0
 	resolver := collect.NewDNSResolver(p.Cfg.DNSConcurrency, 5*time.Second)
@@ -453,7 +469,7 @@ func (p *Pipeline) Scan(ctx context.Context, proj *model.Project) (summary *Scan
 	}
 	logLine(proj.Name, fmt.Sprintf("收集完成，共 %d 条资产，入库并对比变动", len(all)))
 	prog.setStage(fmt.Sprintf("入库对比变动（%d 条资产）", len(all)), 90)
-	result, err := p.persistAndDiff(proj, runID, all)
+	result, err := p.persistAndDiff(proj, runID, all, portMode)
 	if err != nil {
 		notify.Publish(notify.KindScan, proj.Name, "扫描失败: "+err.Error())
 		return fail(err)

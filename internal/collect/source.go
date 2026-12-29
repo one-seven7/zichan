@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	"zichan/internal/model"
@@ -153,13 +154,35 @@ func RunPortSources(ctx context.Context, proj *model.Project, tgt *Target, enabl
 	if !useNaabu && !hasBuiltin {
 		return nil
 	}
-	collector := Collector(&PortScanCollector{})
-	if useNaabu {
-		collector = &NaabuCollector{}
+	// v6.18.0: port_scan_mode 门控——connect 强制内置；naabu 强制外部（不可用回退内置）；
+	// auto 维持原行为（勾选 naabu 源且可用则 naabu，否则内置）。
+	mode := strings.ToLower(strings.TrimSpace(opt.Tools["port_scan_mode"]))
+	if mode == "connect" {
+		useNaabu = false
+	} else if mode == "naabu" {
+		useNaabu = true
 	}
-	assets, err := collector.Collect(ctx, proj, tgt, opt)
-	if err != nil {
-		opt.Logf("[%s] 端口扫描失败: %v", collector.Name(), err)
+	var assets []*model.Asset
+	if useNaabu {
+		na, nerr := (&NaabuCollector{}).Collect(ctx, proj, tgt, opt)
+		if nerr != nil && hasBuiltin {
+			// naabu 不可用（未安装/被禁）：回退内置 connect，漏扫可解释。
+			opt.Logf("[naabu] 不可用（%v），回退内置 connect", nerr)
+			na, nerr = (&PortScanCollector{}).Collect(ctx, proj, tgt, opt)
+		}
+		if nerr != nil {
+			opt.Logf("[naabu] 端口扫描失败: %v", nerr)
+			return nil
+		}
+		assets = na
+	} else if hasBuiltin {
+		var err error
+		assets, err = (&PortScanCollector{}).Collect(ctx, proj, tgt, opt)
+		if err != nil {
+			opt.Logf("[%s] 端口扫描失败: %v", (&PortScanCollector{}).Name(), err)
+			return nil
+		}
+	} else {
 		return nil
 	}
 	m := map[string][]int{}

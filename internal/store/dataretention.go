@@ -107,9 +107,18 @@ func (s *Store) ArchiveAndPrune(days int, dir string) (string, int64, int64, err
 	if err == nil {
 		runN, err = s.archiveTable(zw, "runs.jsonl", "scan_runs", "started_at", cutoff, runMax)
 	}
+	// v6.18.0 批次C: 站内爬虫 URL 一并归档/清理（last_seen 为时间列）。
+	var siteN int64
+	var siteMax int64
 	if err == nil {
-		meta := fmt.Sprintf("cutoff=%s\ndays=%d\nevents=%d\nruns=%d\ngenerated=%s\nversion=%s\n",
-			cutoff, days, evN, runN, time.Now().Format(time.RFC3339), update.Version)
+		_ = s.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM site_urls WHERE last_seen<?`, cutoff).Scan(&siteMax)
+		if siteMax > 0 {
+			siteN, err = s.archiveTable(zw, "site_urls.jsonl", "site_urls", "last_seen", cutoff, siteMax)
+		}
+	}
+	if err == nil {
+		meta := fmt.Sprintf("cutoff=%s\ndays=%d\nevents=%d\nruns=%d\nsite_urls=%d\ngenerated=%s\nversion=%s\n",
+			cutoff, days, evN, runN, siteN, time.Now().Format(time.RFC3339), update.Version)
 		var mw io.Writer
 		mw, err = zw.Create("meta.txt")
 		if err == nil {
@@ -139,6 +148,11 @@ func (s *Store) ArchiveAndPrune(days int, dir string) (string, int64, int64, err
 		return path, 0, 0, fmt.Errorf("归档完成但删除事件失败（数据已安全归档）: %w", err)
 	}
 	delRuns, err := s.chunkedDeleteOld("scan_runs", "started_at", cutoff, runMax)
+	if siteMax > 0 && err == nil {
+		if _, err := s.chunkedDeleteOld("site_urls", "last_seen", cutoff, siteMax); err != nil {
+			return path, delEvents, delRuns, fmt.Errorf("归档完成但删除站内 URL 失败（数据已安全归档）: %w", err)
+		}
+	}
 	if err != nil {
 		return path, delEvents, 0, fmt.Errorf("归档完成但删除扫描记录失败（数据已安全归档）: %w", err)
 	}
@@ -154,7 +168,7 @@ func verifyArchive(path string) error {
 	defer zr.Close()
 	// v6.17.2 修正：条目允许为空——某张表恰好 0 行旧数据时，对应 JSONL 合法为空
 	// （meta.txt 里记录了各表条数，可对照）。校验只确认三个条目都存在。
-	want := map[string]bool{"events.jsonl": false, "runs.jsonl": false, "meta.txt": false}
+	want := map[string]bool{"events.jsonl": false, "runs.jsonl": false, "meta.txt": false, "site_urls.jsonl": false}
 	for _, e := range zr.File {
 		if _, ok := want[e.Name]; ok {
 			want[e.Name] = true

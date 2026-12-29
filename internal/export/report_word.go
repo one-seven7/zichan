@@ -26,7 +26,7 @@ const (
 
 // LoadReportInput 从库装载单项目报告数据（资产 + 事件）。
 func LoadReportInput(st *store.Store, p *model.Project) (ReportInput, error) {
-	assets, _, err := st.ListAssets(p.ID, "", "", "", false, 1000000, 0)
+	assets, _, err := st.ListAssets(p.ID, "", "", "", "", false, 1000000, 0)
 	if err != nil {
 		return ReportInput{}, err
 	}

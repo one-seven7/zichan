@@ -153,6 +153,7 @@ func (s *Store) DeleteProject(id string) error {
 		// v6.16.0: also purge per-project dictionaries + quota-cache settings keys
 		// (previously orphaned rows/keys accumulated per deleted project).
 		`DELETE FROM import_dicts WHERE project_id=?`,
+		`DELETE FROM candidate_roots WHERE project_id=?`,
 		`DELETE FROM settings WHERE key LIKE 'qt_cache_%_'||?`,
 		`DELETE FROM projects WHERE id=?`,
 	} {

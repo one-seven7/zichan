@@ -16,6 +16,7 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 	root := q.Get("root")
 	host := q.Get("q")
 	tag := q.Get("tag")
+	tech := q.Get("tech")
 	onlyActive := q.Get("active") != "0"
 	limit := atoi(q.Get("limit"), 200)
 	if limit > 2000 { limit = 2000 } // v6.16.0: bounded to avoid whole-table materialization
@@ -44,7 +45,7 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		if limit <= 0 {
 			limit = 200
 		}
-		rows, total, err := s.Store.ListHostAssets(pathID(r), root, host, tag, onlyActive, limit, offset)
+		rows, total, err := s.Store.ListHostAssets(pathID(r), root, host, tag, tech, onlyActive, limit, offset)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -59,7 +60,7 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"total": total, "items": rows, "tags": tags})
 		return
 	}
-	assets, total, err := s.Store.ListAssets(pathID(r), root, host, tag, onlyActive, limit, offset)
+	assets, total, err := s.Store.ListAssets(pathID(r), root, host, tag, tech, onlyActive, limit, offset)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -72,4 +73,15 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		tags = []string{}
 	}
 	writeJSON(w, 200, map[string]any{"total": total, "items": assets, "tags": tags})
+}
+
+// handleTechs GET /api/techs?project_id= —— 组件聚合（v6.18.0 按组件反查视图）。
+func (s *Server) handleTechs(w http.ResponseWriter, r *http.Request) {
+	projectID := r.URL.Query().Get("project_id")
+	rows, err := s.Store.ListTechs(projectID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": rows})
 }

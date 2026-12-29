@@ -40,6 +40,7 @@ zichan 是一个用 Go 编写的 Web 端资产收集与持续监控工具：创�
 - **v6.17.1 大数据量性能优化**：仪表盘 5.65s→0.50s（15 万资产+40 万事件基准实测，连续点击命中 5s 缓存）、变动事件全局分组 9.24s→0.21s（事件 host 列启动回填 + 三个新索引）、今日事件 LIKE 全扫改范围比较、前端三视图（仪表盘/项目/变动事件）骨架即时渲染；首次启动自动建索引与 ANALYZE，无需手工动数据库
 - **v6.17.3 命中展示补全**：资产列表命中主机红色「敏感/暴露」徽章（悬停命中数）、修复详情弹窗敏感信息解析（JSON 数组此前被当逗号串拆成乱码碎片）、聚合视图并入组内成员命中
 - **v6.17.4 设置功能全量审计**：36 键三方对账（白名单/前端/消费点）+ 全键回写冒烟；修复 `ddg_enabled` 与 `path_dict` 死设置（引擎透传遗漏，此前配置不生效）
+- **v6.18.0 审计改造包**：**暴露面规则库外置**（data/rules/exposure.json 热加载，内置 24 类高频未授权面规则、403/404 硬排除、命中带规则名与风险级，无需重编译即可增改检测项）、**port_scan_mode**（auto/connect/naabu，connect 超时二次确认 + HTTP 已存活端口无条件并入端口资产）、**UDP 面扩展**（`udp_ports` 可配 11 端口、SSDP 默认关、`udp/` 服务前缀与 TCP 同端口共存、无响应不入库）、**组件反查视图**（asset_tech 关联表 + 组件下拉 + /api/techs 聚合，「哪些资产用了 X」秒答）、**站内爬虫**（有界 BFS 同源采集 site_urls 表，深层 URL 喂暴露面规则与敏感检测）、**CDN 后源站检测**（5 类证据打分 + Host/SNI 主动确认三指纹比对，origin_ip/置信度/证据入资产）、**同主体主域发现**（TXT/SPF/证书SAN/MX/品牌词五线索产候选，人工确认才入扫描——候选绝不自动探测）
 - **零依赖部署**：内置采集能力均为原生 Go 实现，无外部工具也能跑通全流程；单二进制 + SQLite，前端静态资源 embed 进二进制
 
 ## 快速开始
@@ -160,10 +161,15 @@ log:
 | `api_token` | 程序化调用 Token（空 = 禁用；请求头 `X-API-Token`，`/metrics` 亦可 `?token=`） |
 | `webhook_ignore` | Webhook 噪音过滤（逗号分隔关键词，项目名/消息命中即不推送） |
 | `alert_flap_dedup_min` / `alert_quiet_hours` | 告警降噪：事件抖动抑制窗口（分钟，0=关）/ 静默时段（如 23:00-08:00，窗口内只落库不推送） |
-| `path_dict` | 路径字典探测（逗号/换行分隔，`/admin` 或 `/admin::关键词`，≤50 条；配合 `exposure_enabled`） |
+| `path_dict` | 路径字典探测（逗号/换行分隔，`/admin` 或 `/admin::关键词`，≤50 条；配合 `exposure_enabled`；低置信通道，与规则库并存） |
+| `port_scan_mode` | 端口扫描模式（auto=勾选 naabu 源且可用则用 naabu，否则内置 connect；connect/另 naabu 强制指定；运行摘要记录实际模式） |
 | `ddg_enabled` | DuckDuckGo 子域源开关（1=启用，被动子域收集补充） |
 | `report_logo` | Word 封面 Logo（PNG data URL，≤512KB，空 = 不嵌入） |
 | `report_person` / `report_unit` / `report_dept` | 封面模板（人员/单位/部门，导出面板保存、下次导出自动带出） |
+| `entity_discovery_enabled` | 主体发现开关（勾选后项目详情页可发起候选主域发现；候选人工确认后才入扫描） |
+| `udp_ports` / `udp_ssdp_probe` | UDP 探测端口清单（默认 11 端口内置集）/ SSDP 探测（默认关，单条 M-SEARCH 4KB 缓冲） |
+| `crawl_enabled` / `crawl_max_depth` / `crawl_max_urls` | 站内爬虫开关 / 深度（默认 2）/ 单目标 URL 上限（默认 200），严格同源 |
+| `origin_detect_enabled` | CDN 后源站检测（默认关；多线索打分 + Host/SNI 主动确认，命中写 origin_ip） |
 
 除设置页表单外，DNS 爆破字典按「**内置系统字典 → 数据目录自定义文件 → 项目字典**」顺序扫描（所有资产收集完后统一去重）：① 在**数据目录**（数据库所在目录，默认 `data/`，容器内 `/app/data`）放一个 `dict_subdomains_custom.txt`（每行一个词条，支持 `#` 注释），无需重启即时生效；② **项目字典**在各项目里维护（项目详情「批量导入」弹窗内「编辑项目字典」入口，或 `GET/PUT /api/projects/{id}/dict`），导入资产时子域前缀会**自动提取**进字典（逐级剥离，适配三 / 四 / 五级等任意层级域名，如 `a.b.example.com` → `a.b.example.com` / `a.b.example` / `a.b` / `a`），重扫时叠加在系统字典之后一起扫。
 
@@ -203,6 +209,12 @@ log:
 | GET | `/api/data/archives` | 归档文件列表（名称/大小/时间） |
 | GET | `/api/data/archives/{name}` | 下载归档 zip（含 events.jsonl / runs.jsonl / meta.txt） |
 | DELETE | `/api/data/archives/{name}` | 删除归档文件 |
+| POST | `/api/rules/exposure` | 暴露面规则库读写（JSON 规则热加载，保存即生效无需重启；GET 返回当前规则或内置默认） |
+| GET | `/api/techs` | 组件聚合（tech/资产数/涉及项目数/样例 host，`?project_id=` 可选） |
+| POST | `/api/projects/{id}/entity-discover` | 主体发现（TXT/SAN/MX/品牌词五线索，只产候选；需 `entity_discovery_enabled`） |
+| GET | `/api/projects/{id}/candidates` | 候选主域列表 |
+| POST | `/api/projects/{id}/candidates/{cid}/confirm` | 确认候选（追加 targets_raw） |
+| POST | `/api/projects/{id}/candidates/{cid}/reject` | 拒绝候选 |
 | POST | `/api/projects/{id}/snapshots` | 创建资产快照（body `{"label":"..."}` 可空；保留最近 20 份自动淘汰） |
 | GET | `/api/projects/{id}/snapshots` | 快照列表（新→旧，不含数据体） |
 | DELETE | `/api/projects/{id}/snapshots/{sid}` | 删除单份快照 |
@@ -210,6 +222,7 @@ log:
 | GET | `/api/projects/{id}/snapshots/diff/export` | 对比结果导出 Excel |
 | GET | `/metrics` | Prometheus 指标（会话 Cookie 或 `?token=<api_token>`） |
 | GET | `/docs` | API 接口文档页（全部路由与方法说明） |
+| GET / PUT | `/api/rules/exposure` | 暴露面规库文件读写（data/rules/exposure.json，保存即热加载；空保存=回退内置规则） |
 | GET / PUT | `/api/report/cover` | 封面模板读写（人员/单位/部门，导出面板保存、下次导出自动带出） |
 | GET | `/api/events` | 全局事件流，默认按域名聚合（`?agg=0` 逐条明细；支持 `?type=` / `?project_id=` 过滤） |
 | GET | `/api/ws` | WebSocket 实时进度推送 |

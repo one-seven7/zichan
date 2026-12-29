@@ -68,12 +68,40 @@ var schema = []string{
 		stage       TEXT DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_runs_project ON scan_runs(project_id)`,
+	`CREATE TABLE IF NOT EXISTS asset_tech (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id TEXT NOT NULL,
+		asset_id   INTEGER NOT NULL,
+		tech       TEXT NOT NULL,
+		version    TEXT DEFAULT ''
+	)`,
+	`CREATE TABLE IF NOT EXISTS site_urls (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id TEXT NOT NULL,
+		host       TEXT DEFAULT '',
+		url        TEXT NOT NULL,
+		title      TEXT DEFAULT '',
+		status     INTEGER DEFAULT 0,
+		source     TEXT DEFAULT 'crawl',
+		first_seen TEXT NOT NULL,
+		last_seen  TEXT NOT NULL
+	)`,
 	`CREATE TABLE IF NOT EXISTS asset_snapshots (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
 		project_id TEXT NOT NULL,
 		label      TEXT DEFAULT '',
 		payload    TEXT DEFAULT '',
 		created_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS candidate_roots (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id TEXT NOT NULL,
+		root       TEXT NOT NULL,
+		source     TEXT DEFAULT '',
+		confidence TEXT DEFAULT '',
+		status     TEXT DEFAULT 'pending',
+		created_at TEXT NOT NULL,
+		UNIQUE(project_id, root)
 	)`,
 	`CREATE TABLE IF NOT EXISTS asset_events (
 		id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +161,9 @@ var columnMigrations = []struct {
 	{"assets", "tls_not_after", `ALTER TABLE assets ADD COLUMN tls_not_after TEXT DEFAULT ''`},
 	{"assets", "exposure", `ALTER TABLE assets ADD COLUMN exposure TEXT DEFAULT ''`},
 	{"assets", "body_hash", `ALTER TABLE assets ADD COLUMN body_hash TEXT DEFAULT ''`},
+	{"assets", "origin_ip", `ALTER TABLE assets ADD COLUMN origin_ip TEXT DEFAULT ''`},
+	{"assets", "origin_confidence", `ALTER TABLE assets ADD COLUMN origin_confidence TEXT DEFAULT ''`},
+	{"assets", "origin_evidence", `ALTER TABLE assets ADD COLUMN origin_evidence TEXT DEFAULT ''`},
 }
 
 // postSchema 依赖「加列迁移新增列」的 DDL，必须在 migrateColumns 之后执行——
@@ -149,6 +180,8 @@ var postSchema = []string{
 	`CREATE INDEX IF NOT EXISTS idx_assets_active_root_host ON assets(root, host) WHERE removed_at IS NULL AND root<>'' AND host<>''`,
 	`CREATE INDEX IF NOT EXISTS idx_events_created ON asset_events(created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_events_proj_host_id ON asset_events(project_id, host, id)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_site_urls ON site_urls(project_id, url)`,
+	`CREATE INDEX IF NOT EXISTS idx_tech ON asset_tech(tech, project_id)`,
 }
 
 // Store 封装数据库连接与所有持久化操作。
@@ -202,6 +235,9 @@ func (s *Store) migrate() error {
 		}
 	}
 	if err := s.backfillEventHosts(); err != nil {
+		return err
+	}
+	if err := s.backfillAssetTech(); err != nil {
 		return err
 	}
 	// v6.17.1: 让规划器认识新索引（ANALYZE 只更新统计，不动数据）。

@@ -13,7 +13,7 @@ import (
 )
 
 // assetCols 为 assets 表通用列。
-const assetCols = `id,project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,removed_at,last_change_type,fingerprint,screenshot,leaks,tags,note,tech,tls_issuer,tls_not_after,exposure,body_hash`
+const assetCols = `id,project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,removed_at,last_change_type,fingerprint,screenshot,leaks,tags,note,tech,tls_issuer,tls_not_after,exposure,body_hash,origin_ip,origin_confidence,origin_evidence`
 
 func scanAsset(row interface{ Scan(...any) error }) (*model.Asset, error) {
 	var a model.Asset
@@ -25,7 +25,8 @@ func scanAsset(row interface{ Scan(...any) error }) (*model.Asset, error) {
 		&a.Scheme, &a.Title, &a.Server, &a.StatusCode, &cdn, &a.Source, &a.Extra,
 		&first, &last, &removed, &a.LastChangeType,
 		&a.Fingerprint, &a.Screenshot, &a.Leaks, &a.Tags, &a.Note,
-		&a.Tech, &a.TLSIssuer, &tlsNA, &a.Exposure, &a.BodyHash); err != nil {
+		&a.Tech, &a.TLSIssuer, &tlsNA, &a.Exposure, &a.BodyHash,
+		&a.OriginIP, &a.OriginConfidence, &a.OriginEvidence); err != nil {
 		return nil, err
 	}
 	a.CDN = cdn != 0
@@ -60,8 +61,8 @@ func (s *Store) UpsertAsset(a *model.Asset) (inserted bool, err error) {
 		return false, err
 	}
 	existed := cnt > 0
-	_, err = s.db.Exec(`INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks,tech,tls_issuer,tls_not_after,exposure,body_hash)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = s.db.Exec(`INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks,tech,tls_issuer,tls_not_after,exposure,body_hash,origin_ip,origin_confidence,origin_evidence)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(project_id,host,ip,port,service) DO UPDATE SET
 		  root=CASE WHEN excluded.root<>'' THEN excluded.root ELSE assets.root END,
 		  scheme=CASE WHEN excluded.scheme<>'' THEN excluded.scheme ELSE assets.scheme END,
@@ -79,11 +80,15 @@ func (s *Store) UpsertAsset(a *model.Asset) (inserted bool, err error) {
 		  tls_not_after=CASE WHEN excluded.tls_not_after<>'' THEN excluded.tls_not_after ELSE assets.tls_not_after END,
 		  exposure=CASE WHEN excluded.exposure<>'' THEN excluded.exposure ELSE assets.exposure END,
 	  body_hash=CASE WHEN excluded.body_hash<>'' THEN excluded.body_hash ELSE assets.body_hash END,
+	  origin_ip=CASE WHEN excluded.origin_ip<>'' THEN excluded.origin_ip ELSE assets.origin_ip END,
+	  origin_confidence=CASE WHEN excluded.origin_confidence<>'' THEN excluded.origin_confidence ELSE assets.origin_confidence END,
+	  origin_evidence=CASE WHEN excluded.origin_evidence<>'' THEN excluded.origin_evidence ELSE assets.origin_evidence END,
 		  removed_at=NULL,
 		  last_seen_at=excluded.last_seen_at`,
 		a.ProjectID, a.Root, a.Host, a.IP, a.Port, a.Service, a.Scheme, a.Title, a.Server,
 		a.StatusCode, boolInt(a.CDN), a.Source, a.Extra, fmtTime(a.FirstSeenAt), now,
-		a.Fingerprint, a.Screenshot, a.Leaks, a.Tech, a.TLSIssuer, tlsNotAfterStr(a), a.Exposure, a.BodyHash)
+		a.Fingerprint, a.Screenshot, a.Leaks, a.Tech, a.TLSIssuer, tlsNotAfterStr(a), a.Exposure, a.BodyHash,
+		a.OriginIP, a.OriginConfidence, a.OriginEvidence)
 	if err != nil {
 		return false, fmt.Errorf("写入资产失败: %w", err)
 	}
@@ -118,8 +123,8 @@ func (s *Store) GetAsset(projectID string, k model.AssetKey) (*model.Asset, erro
 }
 
 // ListAssets 按项目列出资产，root/host/tag 可选过滤，支持分页。
-func (s *Store) ListAssets(projectID, root, host, tag string, onlyActive bool, limit, offset int) ([]*model.Asset, int, error) {
-	where, args := assetWhere(projectID, root, host, tag, onlyActive)
+func (s *Store) ListAssets(projectID, root, host, tag, tech string, onlyActive bool, limit, offset int) ([]*model.Asset, int, error) {
+	where, args := assetWhere(projectID, root, host, tag, tech, onlyActive)
 	var total int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM assets `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -166,7 +171,7 @@ func (s *Store) GetAssetsByHost(projectID, host string) ([]*model.Asset, error) 
 }
 
 // assetWhere 组装过滤条件。
-func assetWhere(projectID, root, host, tag string, onlyActive bool) (string, []any) {
+func assetWhere(projectID, root, host, tag, tech string, onlyActive bool) (string, []any) {
 	conds := []string{"project_id=?"}
 	args := []any{projectID}
 	if root != "" {
@@ -189,6 +194,11 @@ func assetWhere(projectID, root, host, tag string, onlyActive bool) (string, []a
 		// tags 为逗号分隔串：LIKE 匹配任一段（前后加逗号归一化避免子串误命中）。
 		conds = append(conds, "(','||tags||',') LIKE ?")
 		args = append(args, "%,"+tag+",%")
+	}
+	if tech != "" {
+		// v6.18.0: 组件反查过滤——走 asset_tech 关联表（索引化，比 LIKE JSON 可靠）。
+		conds = append(conds, "id IN (SELECT asset_id FROM asset_tech WHERE tech=?)")
+		args = append(args, tech)
 	}
 	if onlyActive {
 		conds = append(conds, "removed_at IS NULL")
@@ -366,10 +376,10 @@ func dedupAppend[T comparable](list []T, v T) []T {
 // 同一 Host 的行跨 500 条边界时会出现在两页里（每页行数不足且互相重复）。
 // 实现上先在无 offset 的大窗口（≤20000 行）内完成聚合，再对分组切片做窗口。
 // 注意：匹配行超过 20000 时窗口外的组不参与聚合，total 为近似值（v6.16.1 注明）。
-func (s *Store) ListHostAssets(projectID, root, q, tag string, onlyActive bool, limit, offset int) ([]*HostAsset, int, error) {
+func (s *Store) ListHostAssets(projectID, root, q, tag, tech string, onlyActive bool, limit, offset int) ([]*HostAsset, int, error) {
 	// 聚合窗口：不分页地取全部匹配行（上限 20000 行防失控）。
 	window := 20000
-	assets, _, err := s.ListAssets(projectID, root, q, tag, onlyActive, window, 0)
+	assets, _, err := s.ListAssets(projectID, root, q, tag, tech, onlyActive, window, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -574,8 +584,8 @@ func itoaBatch(n int) string { return strconv.Itoa(n) }
 
 // upsertAssetStmt 批量 upsert 单条 SQL（与 UpsertAsset 相同语义：指纹字段非空新值覆盖旧值；
 // tags / note 为人工维护字段，upsert 永不触碰）。
-const upsertAssetStmt = `INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks,tech,tls_issuer,tls_not_after,exposure,body_hash)
-	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+const upsertAssetStmt = `INSERT INTO assets(project_id,root,host,ip,port,service,scheme,title,server,status_code,cdn,source,extra,first_seen_at,last_seen_at,fingerprint,screenshot,leaks,tech,tls_issuer,tls_not_after,exposure,body_hash,origin_ip,origin_confidence,origin_evidence)
+	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(project_id,host,ip,port,service) DO UPDATE SET
 	  root=CASE WHEN excluded.root<>'' THEN excluded.root ELSE assets.root END,
 	  scheme=CASE WHEN excluded.scheme<>'' THEN excluded.scheme ELSE assets.scheme END,
@@ -593,6 +603,9 @@ const upsertAssetStmt = `INSERT INTO assets(project_id,root,host,ip,port,service
 	  tls_not_after=CASE WHEN excluded.tls_not_after<>'' THEN excluded.tls_not_after ELSE assets.tls_not_after END,
 	  exposure=CASE WHEN excluded.exposure<>'' THEN excluded.exposure ELSE assets.exposure END,
 	  body_hash=CASE WHEN excluded.body_hash<>'' THEN excluded.body_hash ELSE assets.body_hash END,
+	  origin_ip=CASE WHEN excluded.origin_ip<>'' THEN excluded.origin_ip ELSE assets.origin_ip END,
+	  origin_confidence=CASE WHEN excluded.origin_confidence<>'' THEN excluded.origin_confidence ELSE assets.origin_confidence END,
+	  origin_evidence=CASE WHEN excluded.origin_evidence<>'' THEN excluded.origin_evidence ELSE assets.origin_evidence END,
 	  removed_at=NULL,
 	  last_seen_at=excluded.last_seen_at`
 
@@ -611,11 +624,11 @@ func (s *Store) UpsertAssetsBatch(assets []*model.Asset) (int, error) {
 			end = len(assets)
 		}
 		chunk := assets[start:end]
-		keys := make([]model.AssetKey, 0, len(chunk))
+		chunkKeys := make([]model.AssetKey, 0, len(chunk))
 		for _, a := range chunk {
-			keys = append(keys, a.Key())
+			chunkKeys = append(chunkKeys, a.Key())
 		}
-		pre, err := s.GetAssetsByKeys(assets[0].ProjectID, keys)
+		pre, err := s.GetAssetsByKeys(assets[0].ProjectID, chunkKeys)
 		if err != nil {
 			return inserted, err
 		}
@@ -640,11 +653,20 @@ func (s *Store) UpsertAssetsBatch(assets []*model.Asset) (int, error) {
 				if _, err := stmt.Exec(a.ProjectID, a.Root, a.Host, a.IP, a.Port, a.Service,
 					a.Scheme, a.Title, a.Server, a.StatusCode, boolInt(a.CDN), a.Source, a.Extra,
 					fmtTime(a.FirstSeenAt), now, a.Fingerprint, a.Screenshot, a.Leaks,
-					a.Tech, a.TLSIssuer, tlsNotAfterStr(a), a.Exposure, a.BodyHash); err != nil {
+					a.Tech, a.TLSIssuer, tlsNotAfterStr(a), a.Exposure, a.BodyHash,
+					a.OriginIP, a.OriginConfidence, a.OriginEvidence); err != nil {
 					return fmt.Errorf("批量写入资产失败 (%s): %w", a.Host, err)
 				}
 			}
-			return tx.Commit()
+			if err := tx.Commit(); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			// v6.18.0: 组件反查同步——本 chunk 提交后按键重建 asset_tech 行。
+			if err := s.syncAssetTechByKeys(assets[0].ProjectID, chunkKeys); err != nil {
+				return err
+			}
+			return nil
 		}(); err != nil {
 			_ = tx.Rollback()
 			return inserted, err

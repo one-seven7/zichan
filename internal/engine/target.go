@@ -8,6 +8,7 @@ import (
 
 	"zichan/internal/collect"
 	"zichan/internal/model"
+	"zichan/internal/store"
 )
 
 // scanTarget 对单个目标执行完整采集流水线，返回该目标的资产列表。
@@ -105,10 +106,13 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	portsByIP := collect.RunPortSources(ctx, proj, pt, enabled, opt)
 	prog.advance("端口扫描 "+tgt.Root, "port")
 
-	// 3.2 UDP 服务探测（v6.7.1：DNS/NTP/SNMP 三个可靠响应协议，有响应才记资产）。
-	// 端口并入 portsByIP 由汇合循环产出资产（service 由 ServiceName 映射）。
+	// 3.2 UDP 服务探测（v6.18.0：端口清单可配 udp_ports，open 才入库，
+	// service 前缀 udp/ 与 TCP 同端口区分键序；unknown 仅统计不入库）。
+	// 资产直收 udpAssets（不走 portsByIP——此前并入后经 ServiceName 映射
+	// 丢失 udp/ 前缀，UDP 53 与 TCP 53 互相覆盖）。
+	var udpAssets []*model.Asset
 	for _, a := range collect.RunUDPProbes(ctx, tgt.IPs, opt) {
-		portsByIP[a.IP] = append(portsByIP[a.IP], a.Port)
+		udpAssets = append(udpAssets, a)
 	}
 
 	// 3.5 nmap 服务指纹（可选源；外部工具不可用时静默跳过，不影响主流程）
@@ -268,6 +272,14 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	cyberAssets, _ := collect.RunCyberspaceSources(ctx, proj, tgt, enabled, opt, keys)
 	prog.advance("测绘检索 "+tgt.Root, "cyber")
 
+	// v6.18.0: HTTP 探测已存活的 host:port 无条件并入端口集合——connect 模式下
+	// 被防火墙 drop 的端口可能误判关闭，但 HTTP 实测存活即端口存在（补盲区）。
+	for _, a := range httpAssets {
+		if a.Port > 0 && a.IP != "" && !containsInt(portsByIP[a.IP], a.Port) {
+			portsByIP[a.IP] = append(portsByIP[a.IP], a.Port)
+		}
+	}
+
 	// 汇合结果：解析资产 + 端口资产 + nmap 指纹 + HTTP 资产 + 测绘资产
 	out := make([]*model.Asset, 0, len(resolved)+len(httpAssets)+len(cyberAssets)+len(nmapAssets))
 	out = append(out, resolved...)
@@ -287,6 +299,16 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	out = append(out, httpAssets...)
 	out = append(out, cyberAssets...)
 	out = append(out, post...)
+	// v6.18.0: UDP open 资产直入汇合（service=udp/xxx 已在采集侧标注），
+	// 补齐 Root/Host/ProjectID 后与其他资产同链路去重入库。
+	for _, a := range udpAssets {
+		a.ProjectID = proj.ID
+		a.Root = tgt.Root
+		if a.Host == "" {
+			a.Host = hostForIP(a.IP, resolved, tgt)
+		}
+	}
+	out = append(out, udpAssets...)
 	// 4.8 子域名接管检测（v6.17.0）：CNAME 指向已知可接管服务且返回悬空页特征
 	// → 命中写入资产 Exposure（复用高危暴露面通道：事件/台账/前端标记全链路已有）。
 	// 候选取本目标资产的去重 Host（≤120 个），10 并发，相位总预算 90s，ctx 可中断。
@@ -298,6 +320,41 @@ func (p *Pipeline) scanTarget(ctx context.Context, proj *model.Project, tgt *col
 	//（报告/详情页可展示运营商与自治域归属）。失败静默，不影响主流程。
 	if !tgt.IsIP {
 		collect.ApplyASNScan(ctx, out, opt)
+	}
+
+	// 4.85 站内爬虫（v6.18.0 批次C，审计项 6）：crawl_enabled 开启时对存活 Web
+	// 资产做有界 BFS（严格同源、深度/数量硬边界），URL 入 site_urls 独立表；
+	// 采到的 URL 喂暴露面规则库与敏感检测（命中走既有通道），同根域反哺 jsHosts。
+	if crawlOpt := collect.CrawlOptionsOf(opt); crawlOpt.Enabled && !tgt.IsIP {
+		rows, crawlAssets, jsFeed := collect.ApplyCrawlScan(ctx, proj.ID, out, crawlOpt, opt)
+		if len(rows) > 0 {
+			if err := p.Store.UpsertSiteURLs(proj.ID, toSiteURLIn(rows)); err != nil {
+				logLine(proj.Name, "[crawl] site_urls 写入失败: "+err.Error())
+			}
+		}
+		if len(crawlAssets) > 0 {
+			out = append(out, crawlAssets...)
+		}
+		for _, h := range jsFeed {
+			jsHosts = append(jsHosts, h)
+		}
+		jsHosts = dedupStrings(jsHosts)
+	}
+
+	// 4.875 CDN 源站检测（v6.18.0 批次C，审计项 2）：origin_detect_enabled 开启且
+	// 存在 CDN 资产时做多线索打分 + Host/SNI 主动确认，命中写 origin_* 列。
+	if opt.Tools["origin_detect_enabled"] == "1" && !tgt.IsIP {
+		for _, hit := range collect.ApplyOriginScan(ctx, out, opt.RulesPath, opt) {
+			for _, a := range out {
+				if a.Host == hit.Host && a.OriginIP == "" {
+					a.OriginIP = hit.OriginIP
+					a.OriginConfidence = hit.Confidence
+					ev, _ := json.Marshal(hit.Evidence)
+					a.OriginEvidence = string(ev)
+					break
+				}
+			}
+		}
 	}
 
 	// v6.7.0：TLS 证书采集（尽力而为的增强——对 TLS 端口/https 资产做一次握手，
@@ -432,4 +489,13 @@ func ipCoveredByDomain(ip string, resolved []*model.Asset) bool {
 		}
 	}
 	return false
+}
+
+// toSiteURLIn 爬虫行 → store 落库行（collect 与 store 类型解耦）。
+func toSiteURLIn(rows []collect.SiteURLRow) []store.SiteURLIn {
+	out := make([]store.SiteURLIn, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, store.SiteURLIn{URL: r.URL, Title: r.Title, Status: r.Status})
+	}
+	return out
 }

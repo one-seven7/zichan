@@ -47,6 +47,7 @@ type Options struct {
 	KnownPrefixes   []string          // v6.9.0 项目历史子域首段标签（dnsbrute 组合变异用）
 	Tools           map[string]string // 外部工具路径/命令设置（tool_* 键，命令可含 {{target}} 占位符）
 	ScreenshotDir   string            // 截图保存目录（screenshot_enabled=1 时由引擎注入，空 = 截图关闭）
+	RulesPath       string            // v6.18.0: 暴露面规库文件路径（data/rules/exposure.json，空 = 仅内置规则）
 	Verbose         bool
 	Progress        func(msg string) // 进度回调（可为 nil）
 }

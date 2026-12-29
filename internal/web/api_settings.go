@@ -44,6 +44,14 @@ type settingsPayload struct {
 	PathDict           string `json:"path_dict"`              // v6.17.0 路径字典（逗号/换行分隔，/admin 或 /admin::关键词）
 	ReportLogo         string `json:"report_logo"`             // v6.17.0 Word 封面 Logo（PNG data URL，≤512KB）
 	DDGEnabled         string `json:"ddg_enabled"`             // v6.17.0 DuckDuckGo 子域源开关（1=启用）
+	EntityDiscovery    string `json:"entity_discovery_enabled"` // v6.18.0 主体发现开关（1=启用，候选主域人工确认后入扫描）
+	CrawlEnabled       string `json:"crawl_enabled"`           // v6.18.0 站内爬虫开关（1=启用）
+	CrawlMaxDepth      string `json:"crawl_max_depth"`         // v6.18.0 爬虫最大深度（默认 2，上限 5）
+	CrawlMaxURLs       string `json:"crawl_max_urls"`          // v6.18.0 单目标 URL 上限（默认 200，上限 2000）
+	OriginDetectEnabled string `json:"origin_detect_enabled"`  // v6.18.0 CDN 源站检测开关（1=启用）
+	PortScanMode       string `json:"port_scan_mode"`          // v6.18.0 端口扫描模式（auto/connect/naabu，默认 auto）
+	UdpPorts           string `json:"udp_ports"`               // v6.18.0 UDP 探测端口清单（逗号分隔，空=内置探针全表）
+	UdpSsdpProbe       string `json:"udp_ssdp_probe"`          // v6.18.0 SSDP 探测开关（1=启用 1900，默认关——探测包可能被当放大媒介）
 	MaxConcurrentScans string `json:"max_concurrent_scans"`    // v6.7.0 全局并发扫描上限（0 = 不限制）
 	EventRetentionDays string `json:"event_retention_days"`
 	PortRange          string `json:"port_range"` // 端口扫描范围（如 "80,443,1000-2000"，空 = 内置默认端口表）
@@ -88,6 +96,14 @@ var settingFields = []struct {
 	{"path_dict", "text", func(p *settingsPayload) string { return p.PathDict }},
 	{"report_logo", "text", func(p *settingsPayload) string { return p.ReportLogo }},
 	{"ddg_enabled", "text", func(p *settingsPayload) string { return p.DDGEnabled }},
+	{"entity_discovery_enabled", "text", func(p *settingsPayload) string { return p.EntityDiscovery }},
+	{"crawl_enabled", "text", func(p *settingsPayload) string { return p.CrawlEnabled }},
+	{"crawl_max_depth", "text", func(p *settingsPayload) string { return p.CrawlMaxDepth }},
+	{"crawl_max_urls", "text", func(p *settingsPayload) string { return p.CrawlMaxURLs }},
+	{"origin_detect_enabled", "text", func(p *settingsPayload) string { return p.OriginDetectEnabled }},
+	{"port_scan_mode", "text", func(p *settingsPayload) string { return p.PortScanMode }},
+	{"udp_ports", "text", func(p *settingsPayload) string { return p.UdpPorts }},
+	{"udp_ssdp_probe", "text", func(p *settingsPayload) string { return p.UdpSsdpProbe }},
 	{"max_concurrent_scans", "text", func(p *settingsPayload) string { return p.MaxConcurrentScans }},
 	{"event_retention_days", "text", func(p *settingsPayload) string { return p.EventRetentionDays }},
 	{"port_range", "text", func(p *settingsPayload) string { return p.PortRange }},

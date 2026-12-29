@@ -85,15 +85,17 @@ async function renderDetail(id, q, root) {
   if (q) params.set('q', q);
   if (root) params.set('root', root);
   if (detail.tag) params.set('tag', detail.tag);
+  if (detail.tech) params.set('tech', detail.tech);
   if (detail.showRemoved) params.set('active', '0');
   if (detail.iconHash) params.set('icon', detail.iconHash);
   const agg = detail.view === 'agg';
   if (agg) params.set('agg', '1');
-  const [p, assets, runs, rootsData] = await Promise.all([
+  const [p, assets, runs, rootsData, techsData] = await Promise.all([
     api('/api/projects/' + id),
     api(`/api/projects/${id}/assets?` + params.toString()),
     api(`/api/projects/${id}/runs?limit=20`),
     api(`/api/projects/${id}/assets/roots`),
+    api('/api/techs?project_id=' + id),
   ]);
   if (typeof renderSeq !== 'undefined' && seq !== renderSeq) return; // v6.6.1 守卫
   if (seq !== renderSeq) return; // v6.6.1：快速切路由时旧响应不覆盖新视图
@@ -183,6 +185,8 @@ async function renderDetail(id, q, root) {
     <input id="q" placeholder="搜索域名/IP" value="${esc(q)}" onkeydown="if(event.key==='Enter'){detail.page=1;reloadDetail('${id}')}">
     <select id="rootSel" onchange="reloadDetail('${id}')"><option value="">全部目标</option>
       ${rootOpts.map(([v, label]) => `<option value="${esc(v)}" ${v === root ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+    <select id="techSel" onchange="reloadDetail('${id}')"><option value="">全部组件</option>
+      ${(techsData && techsData.items ? techsData.items : []).map((t) => `<option value="${esc(t.tech)}" ${detail.tech === t.tech ? 'selected' : ''}>${esc(t.tech)} (${t.count})</option>`).join('')}</select>
     <select id="tagSel" onchange="filterByTag('${id}')"><option value="">全部标签</option>
       ${allTags.map((t) => `<option value="${esc(t)}" ${t === detail.tag ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
     <button class="btn small" onclick="reloadDetail('${id}')">搜索</button>
@@ -210,8 +214,10 @@ async function renderDetail(id, q, root) {
       : '<div class="empty">尚无扫描记录</div>'}
   </div>
   <div class="panel"><h3>快照对比</h3><div id="snapBox"><div class="muted">加载中…</div></div></div>
+  <div class="panel"><h3>主体发现（候选主域，人工确认后才入扫描）<span style="flex:1"></span><button type="button" class="btn small" onclick="entityDiscover('${id}')">🔍 发起发现</button></h3><div id="candBox"><div class="muted">加载中…</div></div></div>
   <div id="modal"></div>`;
   loadSnapshots(id);
+  loadCandidates(id);
 }
 /* hostLink 域名单元格：名称可点击（弹窗查看该域名全部明细与变动历史），
    有 scheme 时附「↗」站点直达链接，末尾附「🗑️」手动删除入口（不属于本项目的域名可移除，
@@ -277,6 +283,7 @@ async function submitDeleteAsset(ev) {
 function reloadDetail(id) {
   const q = $('#q') ? $('#q').value.trim() : '';
   const root = $('#rootSel') ? $('#rootSel').value : '';
+  detail.tech = $('#techSel') ? $('#techSel').value : '';
   renderDetail(id, q, root).catch((e) => toast(e.message, true));
 }
 
@@ -462,7 +469,7 @@ function renderHostDetail(host, d) {
         ${detailKV('技术栈', techs.map((t) => `<span class="tag cdn">${esc(t)}</span>`).join(' ') || '-')}
         ${detailKV('TLS 颁发者', tlsIssuers.map(esc).join('<br>') || '-')}
         ${detailKV('证书有效期', tlsNA ? `<span ${tlsSoon ? 'style="color:var(--red)"' : ''}>${fmtTime(tlsNA)}${tlsSoon ? '（30 天内到期）' : ''}</span>` : '-')}
-        ${detailKV('高危暴露面', exposures.map((x) => `<span class="tag removed" title="${esc(x.path || '')}">${esc(x.note || x.path)}</span>`).join(' ') || '-')}
+        ${detailKV('高危暴露面' + (exposures.length ? `（${exposures.length}）` : ''), exposures.map((x) => `<span class="tag removed" title="${esc(x.path || '')}">${esc(x.rule ? x.rule + '：' : '')}${esc(x.note || x.path)}${x.risk ? ` <span style="color:var(--red)">[${esc(x.risk)}]</span>` : ''}</span>`).join(' ') || '-')}
         ${detailKV('Favicon Hash', favicons.map((h) => '<a class="link" style="cursor:pointer" data-act="icon-filter" data-arg-name="' + esc(h) + '">' + esc(h) + '</a>').join('<br>') || '-')}
         ${dnsRec ? detailKV('MX 记录', (dnsRec.mx || []).map(esc).join('<br>') || '-') : ''}
         ${dnsRec ? detailKV('NS 记录', (dnsRec.ns || []).map(esc).join(', ') || '-') : ''}
@@ -606,4 +613,55 @@ async function runSnapshotDiff(id) {
     ${block('🟢 新增', (res.added || []).length, (res.added || []).map(rowHtml).join(''))}
     ${block('🔴 下线', (res.removed || []).length, (res.removed || []).map(rowHtml).join(''))}
     ${block('🟡 变更', (res.changed || []).length, (res.changed || []).map(chRow).join(''))}`;
+}
+
+/* entityDiscover v6.18.0：发起同主体候选主域发现（红线：只产候选，人工确认后才入扫描）。 */
+async function entityDiscover(id) {
+  try {
+    const r = await api(`/api/projects/${id}/entity-discover`, { method: 'POST' });
+    toast(`主体发现完成：新增候选 ${r.added} 条`);
+    loadCandidates(id);
+  } catch (e) {
+    toast('主体发现失败: ' + e.message);
+  }
+}
+
+/* loadCandidates 候选主域面板（pending 可确认/拒绝，confirmed 已入 targets_raw）。 */
+async function loadCandidates(id) {
+  const box = document.getElementById('candBox');
+  if (!box) return;
+  try {
+    const r = await api(`/api/projects/${id}/candidates`);
+    const items = r.items || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">暂无候选主域——点击「发起发现」从 TXT/SAN/MX/品牌词收集线索</div>';
+      return;
+    }
+    const srcLabel = { txt: 'TXT/SPF', san: '证书SAN', mx: 'MX/NS', brand: '品牌词' };
+    const confColor = { high: 'var(--red)', medium: 'var(--warn, #d29922)', low: 'var(--muted, #8b949e)' };
+    box.innerHTML = items.map((c) => `<div class="muted" style="display:flex;gap:8px;align-items:center;padding:4px 0;border-bottom:1px solid var(--border,#30363d)">
+      <span class="mono">${esc(c.root)}</span>
+      <span class="tag">${esc(srcLabel[c.source] || c.source)}</span>
+      <span style="color:${confColor[c.confidence] || 'inherit'}">${esc(c.confidence)}</span>
+      <span class="tag ${c.status === 'confirmed' ? 'online' : c.status === 'rejected' ? 'removed' : ''}">${esc(c.status)}</span>
+      <span style="flex:1"></span>
+      ${c.status === 'pending' ? `<button type="button" class="btn small" onclick="candidateAct('${id}',${c.id},'confirm')">✓ 确认入扫描</button>
+      <button type="button" class="btn small" onclick="candidateAct('${id}',${c.id},'reject')">✕ 拒绝</button>` : ''}
+    </div>`).join('');
+  } catch (e) {
+    box.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+
+/* candidateAct 确认（追加 targets_raw）/ 拒绝候选。 */
+async function candidateAct(id, cid, act) {
+  if (act === 'confirm' && !confirm('确认将该候选主域追加进项目目标并参与后续扫描？')) return;
+  if (act === 'reject' && !confirm('拒绝该候选主域？（标记 rejected，可重新发起发现前忽略）')) return;
+  try {
+    const r = await api(`/api/projects/${id}/candidates/${cid}/${act}`, { method: 'POST' });
+    toast(act === 'confirm' ? `已确认 ${r.root} 并加入目标` : `已拒绝 ${r.root}`);
+    loadCandidates(id);
+  } catch (e) {
+    toast('操作失败: ' + e.message);
+  }
 }
